@@ -1,43 +1,11 @@
-#include <benchmark/benchmark.h>
-#include "iubpatch/formats/ups.h"
+#include "format_bench.h"
 
-using namespace iubpatch;
-
-// UPS parsing with minimal patch
-static void BM_UPS_Parse_Minimal(benchmark::State& state) {
-    std::vector<Byte> patch_data = {
-        'U', 'P', 'S', '1',  // Magic
-        0x80,                 // src_size = 0
-        0x80,                 // target_size = 0
-        0x00, 0x00, 0x00, 0x00,  // src_crc
-        0x00, 0x00, 0x00, 0x00,  // target_crc
-        0x00, 0x00, 0x00, 0x00   // patch_crc
-    };
-    
-    for (auto _ : state) {
-        auto result = UPSPatch::load(patch_data);
-        benchmark::DoNotOptimize(result);
-    }
+static void BM_UPS_Parse(benchmark::State& state) {
+    benchmark_patch(state, iubpatch::CreateOptions::Format::UPS, true);
 }
-BENCHMARK(BM_UPS_Parse_Minimal);
+BENCHMARK(BM_UPS_Parse)->Arg(1 << 20)->Arg(32 << 20);
 
-// UPS apply with empty patch
-static void BM_UPS_Apply_Empty(benchmark::State& state) {
-    std::vector<Byte> patch_data = {
-        'U', 'P', 'S', '1',
-        0x80,  // src_size = 0
-        0x80,  // target_size = 0
-        0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00
-    };
-    
-    auto patch = UPSPatch::load(patch_data).value();
-    std::vector<Byte> source;
-    
-    for (auto _ : state) {
-        auto result = patch->apply(source);
-        benchmark::DoNotOptimize(result);
-    }
+static void BM_UPS_Apply(benchmark::State& state) {
+    benchmark_patch(state, iubpatch::CreateOptions::Format::UPS, false);
 }
-BENCHMARK(BM_UPS_Apply_Empty);
+BENCHMARK(BM_UPS_Apply)->Arg(1 << 20)->Arg(32 << 20);

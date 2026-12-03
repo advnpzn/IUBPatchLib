@@ -1,12 +1,14 @@
 #include <benchmark/benchmark.h>
 #include "iubpatch/io.h"
 #include <fstream>
+#include <chrono>
 #include <filesystem>
 
 using namespace iubpatch;
 
 namespace {
-    const char* test_file = "/tmp/iubpatch_bench_test.bin";
+    const std::string test_file = (std::filesystem::temp_directory_path() /
+        ("iubpatch_bench_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))).string();
     
     void create_test_file(std::size_t size) {
         std::ofstream out(test_file, std::ios::binary);
@@ -108,7 +110,7 @@ static void BM_BufferedReader_Open(benchmark::State& state) {
     create_test_file(1024);
     
     for (auto _ : state) {
-        auto reader = open_file_reader(test_file);
+        auto reader = open_file_reader(test_file, false);
         benchmark::DoNotOptimize(reader);
     }
     
