@@ -3,15 +3,13 @@ name: CI/CD
 on:
   push:
     branches: [ main, master, develop ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ main, master ]
-  release:
-    types: [ created ]
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   build:
@@ -22,26 +20,26 @@ jobs:
         os: [ubuntu-24.04, windows-latest, macos-latest]
         shared: ['ON', 'OFF']
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Configure
       run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=${{ matrix.shared }} -DBUILD_EXAMPLES=ON
     - name: Build and test
       run: |
         cmake --build build --config Release --parallel 3
-        ctest --test-dir build -C Release --output-on-failure
+        ctest --test-dir build -C Release --output-on-failure --no-tests=error
     - name: Install and consume
       shell: bash
       run: |
         cmake --install build --config Release --prefix "$PWD/prefix"
         cmake -S tests/consumer -B consumer -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/prefix"
         cmake --build consumer --config Release
-        PATH="$PWD/prefix/bin:$PATH" ctest --test-dir consumer -C Release --output-on-failure
+        PATH="$PWD/prefix/bin:$PATH" ctest --test-dir consumer -C Release --output-on-failure --no-tests=error
     - name: Consume using FetchContent
       if: runner.os == 'Linux'
       run: |
         cmake -S tests/consumer -B embedded -DIUB_SOURCE="$PWD"
         cmake --build embedded --parallel 3
-        ctest --test-dir embedded --output-on-failure
+        ctest --test-dir embedded --output-on-failure --no-tests=error
 
   sanitizer:
     runs-on: ubuntu-24.04
@@ -49,129 +47,66 @@ jobs:
       matrix:
         acceleration: ["ON", "OFF"]
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_STATIC_LIBS=OFF -DIUB_ENABLE_MMAP=${{ matrix.acceleration }} -DIUB_ENABLE_SIMD=${{ matrix.acceleration }} -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
     - run: cmake --build build --parallel 3
-    - run: ctest --test-dir build --output-on-failure
+    - run: ctest --test-dir build --output-on-failure --no-tests=error
 
-  deb-consumer:
+  packages:
+    name: Build and install ${{ matrix.format }} packages
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: DEB
+            image: ubuntu:24.04
+          - format: RPM
+            image: rockylinux/rockylinux:9
+    container: ${{ matrix.image }}
     steps:
-    - uses: actions/checkout@v4
-    - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/usr
-    - run: cmake --build build --parallel 3
-    - working-directory: build
-      run: cpack -G DEB
-    - run: |
-        sudo apt-get install -y ./build/*.deb
-        cmake -S tests/consumer -B consumer
-        cmake --build consumer
-        ctest --test-dir consumer --output-on-failure
+    - name: Install Ubuntu build dependencies
+      if: matrix.format == 'DEB'
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends ca-certificates git cmake make g++ dpkg-dev file
+    - name: Install Rocky Linux build dependencies
+      if: matrix.format == 'RPM'
+      run: dnf install -y git cmake make gcc-c++ rpm-build
+    - uses: actions/checkout@v7
+    - name: Build packages and test the installed CLI and SDK
+      env:
+        RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+      run: bash .github/scripts/package-linux.sh "${{ matrix.format }}"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: linux-${{ matrix.format }}
+        path: |
+          dist/*.deb
+          dist/*.rpm
+          dist/*.tar.gz
+        if-no-files-found: error
 
   release:
-    needs: [build, sanitizer, deb-consumer]
-    name: Build Release Packages
-    runs-on: ubuntu-22.04
-    if: github.event_name == 'release'
-    
+    name: Publish tested packages
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [build, sanitizer, packages]
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    runs-on: ubuntu-24.04
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Get version from tag
-      id: get_version
-      run: |
-        if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-          VERSION=${GITHUB_REF#refs/tags/v}
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-        else
-          echo "version=0.1.0" >> $GITHUB_OUTPUT
-        fi
-    
-    - name: Install build dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y \
-          cmake \
-          g++ \
-          rpm \
-          dpkg-dev \
-          file
-    
-    - name: Configure CMake for Release
-      run: |
-        cmake -B build \
-          -DCMAKE_BUILD_TYPE=Release \
-          -DBUILD_SHARED_LIBS=ON \
-          -DBUILD_STATIC_LIBS=ON \
-          -DBUILD_TOOLS=ON \
-          -DBUILD_EXAMPLES=OFF \
-          -DBUILD_TESTS=OFF \
-          -DCMAKE_INSTALL_PREFIX=/usr
-    
-    - name: Build Release
-      run: cmake --build build --config Release -j$(nproc)
-    
-    - name: Create DEB packages
-      run: |
-        cd build
-        cpack -G DEB
-        ls -lh *.deb
-    
-    - name: Create RPM packages
-      run: |
-        cd build
-        cpack -G RPM
-        ls -lh *.rpm
-    
-    - name: Create TGZ archive
-      run: |
-        cd build
-        cpack -G TGZ
-        ls -lh *.tar.gz
-    
-    - name: Calculate checksums
-      run: |
-        cd build
-        sha256sum *.deb *.rpm *.tar.gz > SHA256SUMS.txt
-        cat SHA256SUMS.txt
-    
-    - name: Upload DEB packages
-      uses: actions/upload-artifact@v4
+    - uses: actions/checkout@v7
+    - uses: actions/download-artifact@v8
       with:
-        name: deb-packages
-        path: build/*.deb
-        retention-days: 90
-    
-    - name: Upload RPM packages
-      uses: actions/upload-artifact@v4
-      with:
-        name: rpm-packages
-        path: build/*.rpm
-        retention-days: 90
-    
-    - name: Upload TGZ archive
-      uses: actions/upload-artifact@v4
-      with:
-        name: tarball
-        path: build/*.tar.gz
-        retention-days: 90
-    
-    - name: Upload checksums
-      uses: actions/upload-artifact@v4
-      with:
-        name: checksums
-        path: build/SHA256SUMS.txt
-        retention-days: 90
-    
-    - name: Upload release assets
-      if: github.event_name == 'release'
-      uses: softprops/action-gh-release@v1
-      with:
-        files: |
-          build/*.deb
-          build/*.rpm
-          build/*.tar.gz
-          build/SHA256SUMS.txt
+        pattern: linux-*
+        merge-multiple: true
+        path: dist
+    - name: Attach packages, checksums, and installation notes to the tag
       env:
-        GITHUB_TOKEN: ${{ secrets.MITO_TOKEN }}
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        RELEASE_TAG: ${{ github.ref_name }}
+      run: bash .github/scripts/publish-release.sh
