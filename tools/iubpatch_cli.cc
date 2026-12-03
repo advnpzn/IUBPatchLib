@@ -1,4 +1,5 @@
 #include "iubpatch/apply.h"
+#include "iubpatch/create.h"
 #include "iubpatch/patch.h"
 #include "iubpatch/api.h"
 #include <iostream>
@@ -11,12 +12,15 @@ void print_usage(const char* program_name) {
     std::cout << "  " << program_name << " apply <patch> <source> <output> [options]\n";
     std::cout << "  " << program_name << " info <patch>\n";
     std::cout << "  " << program_name << " validate <patch> <source>\n";
+    std::cout << "  " << program_name << " verify <patch> <original-source> <output>\n";
     std::cout << "  " << program_name << " --version\n";
     std::cout << "  " << program_name << " --help\n\n";
+    std::cout << "  " << program_name << " create <source> <target> <patch.ips|.ips32|.ups|.bps>\n";
     std::cout << "Commands:\n";
     std::cout << "  apply      Apply patch to source file, creating output\n";
     std::cout << "  info       Display patch information\n";
-    std::cout << "  validate   Validate patch against source file\n\n";
+    std::cout << "  validate   Validate patch against source file\n";
+    std::cout << "  verify     Compare an existing output with the expected patched bytes\n\n";
     std::cout << "Options:\n";
     std::cout << "  --no-checksum  Skip checksum verification\n";
     std::cout << "  --backup       Create backup of original file\n";
@@ -27,7 +31,7 @@ void print_version() {
     auto version = iubpatch::get_version();
     std::cout << "IUBPatchLib version " << version.major << "." 
               << version.minor << "." << version.patch << "\n";
-    std::cout << "Modern C++ library for IPS, UPS, and BPS patch formats\n";
+    std::cout << "Modern C++ library for IPS, IPS32, UPS, and BPS patch formats\n";
 }
 
 int cmd_apply(int argc, char* argv[]) {
@@ -49,7 +53,8 @@ int cmd_apply(int argc, char* argv[]) {
         } else if (std::strcmp(argv[i], "--no-mmap") == 0) {
             options.use_mmap = false;
         } else {
-            std::cerr << "Warning: Unknown option: " << argv[i] << "\n";
+            std::cerr << "Unknown option: " << argv[i] << "\n";
+            return 1;
         }
     }
     
@@ -72,8 +77,8 @@ int cmd_apply(int argc, char* argv[]) {
 }
 
 int cmd_info(int argc, char* argv[]) {
-    if (argc < 3) {
-        std::cerr << "Error: 'info' requires a patch file\n";
+    if (argc != 3) {
+        std::cerr << "Error: 'info' expects exactly one patch file\n";
         return 1;
     }
     
@@ -92,13 +97,14 @@ int cmd_info(int argc, char* argv[]) {
     std::cout << "  File:   " << patch_path << "\n";
     std::cout << "  Format: " << iubpatch::format_to_string(metadata.format) << "\n";
     
-    if (metadata.src_size > 0) {
-        std::cout << "  Source Size: " << metadata.src_size << " bytes\n";
-    }
-    if (metadata.target_size > 0) {
-        std::cout << "  Target Size: " << metadata.target_size << " bytes\n";
-    }
-    
+    if (metadata.src_size)
+        std::cout << "  Source Size: " << *metadata.src_size << " bytes\n";
+    if (metadata.target_size)
+        std::cout << "  Target Size: " << *metadata.target_size << " bytes\n";
+    else
+        std::cout << "  Minimum Target Size: " << metadata.minimum_target_size
+                  << " bytes (final size depends on source)\n";
+
     if (metadata.has_checksums) {
         std::cout << "  Checksums: Available\n";
         std::cout << "    Source: 0x" << std::hex << metadata.source_checksum << std::dec << "\n";
@@ -111,8 +117,8 @@ int cmd_info(int argc, char* argv[]) {
 }
 
 int cmd_validate(int argc, char* argv[]) {
-    if (argc < 4) {
-        std::cerr << "Error: 'validate' requires patch and source files\n";
+    if (argc != 4) {
+        std::cerr << "Error: 'validate' expects a patch and a source file\n";
         return 1;
     }
     
@@ -151,6 +157,12 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     
+    if (command == "create") {
+        if (argc != 5) { print_usage(argv[0]); return 1; }
+        auto result = iubpatch::create_patch_file(argv[2], argv[3], argv[4]);
+        if (!result) { std::cerr << result.error().message << "\n"; return 1; }
+        return 0;
+    }
     if (command == "apply") {
         return cmd_apply(argc, argv);
     }
@@ -159,6 +171,17 @@ int main(int argc, char* argv[]) {
         return cmd_info(argc, argv);
     }
     
+    if (command == "verify") {
+        if (argc != 5) { print_usage(argv[0]); return 1; }
+        auto result = iubpatch::verify_output(argv[2], argv[3], argv[4]);
+        if (!result) {
+            std::cerr << "Verification failed: " << result.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Output matches the expected patched bytes\n";
+        return 0;
+    }
+
     if (command == "validate") {
         return cmd_validate(argc, argv);
     }

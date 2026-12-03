@@ -21,9 +21,14 @@ int main(int argc, char* argv[]) {
     
     std::cout << "Patch Information:\n";
     std::cout << "  Format: " << iubpatch::format_to_string(metadata.format) << "\n";
-    std::cout << "  Source Size: " << metadata.src_size << " bytes\n";
-    std::cout << "  Target Size: " << metadata.target_size << " bytes\n";
-    
+    if (metadata.src_size)
+        std::cout << "  Source Size: " << *metadata.src_size << " bytes\n";
+    if (metadata.target_size)
+        std::cout << "  Target Size: " << *metadata.target_size << " bytes\n";
+    else
+        std::cout << "  Minimum Target Size: " << metadata.minimum_target_size
+                  << " bytes (final size depends on source)\n";
+
     if (metadata.has_checksums) {
         std::cout << "  Source Checksum: 0x" << std::hex << std::setw(8) 
                   << std::setfill('0') << metadata.source_checksum << "\n";

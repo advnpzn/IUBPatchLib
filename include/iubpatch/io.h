@@ -8,6 +8,7 @@
 
 #include "iubpatch/api.h"
 #include "iubpatch/errors.h"
+#include "iubpatch/options.h"
 
 namespace iubpatch {
 
@@ -42,6 +43,7 @@ public:
 
 // use mmap if possible for reading, otherwise falls back to BufferedFileReader
 // still no idea if this is even needed since most roms & patches are small anyways
+namespace detail { struct MappedFileAccess; }
 class IUBPATCH_API MappedFileReader : public FileReader {
 public:
     static Result<std::unique_ptr<MappedFileReader>> open(const std::string& path);
@@ -61,6 +63,7 @@ public:
     }
     
 private:
+    friend struct detail::MappedFileAccess;
     MappedFileReader();
     class Impl;
     std::unique_ptr<Impl> impl_;
@@ -70,6 +73,8 @@ private:
 class IUBPATCH_API BufferedFileReader : public FileReader {
 public:
     static Result<std::unique_ptr<BufferedFileReader>> open(const std::string& path);
+
+    static Result<std::unique_ptr<BufferedFileReader>> open(const std::string& path, std::size_t chunk_size);
 
     ~BufferedFileReader() override;
     
@@ -103,6 +108,7 @@ public:
     Result<void> write_at(std::size_t offset, std::span<const Byte> data) override;
     
     Result<void> flush() override;
+    Result<void> close();
     
 private:
     BufferedFileWriter();
@@ -111,6 +117,8 @@ private:
 };
 
 IUBPATCH_API Result<std::unique_ptr<FileReader>> open_file_reader(const std::string& path, bool prefer_mmap = true);
+
+IUBPATCH_API Result<std::unique_ptr<FileReader>> open_file_reader(const std::string& path, const PatchOptions& options);
 
 IUBPATCH_API Result<std::unique_ptr<FileWriter>> create_file_writer(const std::string& path);
 

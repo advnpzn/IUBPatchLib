@@ -48,6 +48,8 @@ public:
         if (!GetFileSizeEx(impl->file_handle, &size)) {
             return ErrorInfo{ErrorCode::FileReadError, "Cannot get file size: " + path};
         }
+        if (size.QuadPart < 0 || static_cast<std::uintmax_t>(size.QuadPart) > SIZE_MAX)
+            return ErrorInfo{ErrorCode::FileTooLarge, "File exceeds address space: " + path};
         impl->file_size = static_cast<std::size_t>(size.QuadPart);
         
         if (impl->file_size > 0) {
@@ -98,9 +100,10 @@ Result<std::unique_ptr<MappedFileReader>> MappedFileReader::open(const std::stri
 }
 
 Result<Bytes> MappedFileReader::read_all() {
-    if (!impl_ || !impl_->mapped_data) {
+    if (!impl_) {
         return ErrorInfo{ErrorCode::MmapFailed, "No mapped data"};
     }
+    if (impl_->file_size == 0) return Bytes{};
     Bytes result(static_cast<const Byte*>(impl_->mapped_data),
                  static_cast<const Byte*>(impl_->mapped_data) + impl_->file_size);
     return result;
@@ -114,12 +117,13 @@ Result<std::size_t> MappedFileReader::size() const {
 }
 
 Result<Bytes> MappedFileReader::read_range(std::size_t offset, std::size_t length) {
-    if (!impl_ || !impl_->mapped_data) {
+    if (!impl_) {
         return ErrorInfo{ErrorCode::MmapFailed, "No mapped data"};
     }
-    if (offset + length > impl_->file_size) {
+    if (offset > impl_->file_size || length > impl_->file_size - offset) {
         return ErrorInfo{ErrorCode::InvalidArgument, "Read range out of bounds"};
     }
+    if (length == 0) return Bytes{};
     const Byte* start = static_cast<const Byte*>(impl_->mapped_data) + offset;
     Bytes result(start, start + length);
     return result;

@@ -1,3 +1,5 @@
+#include "iubpatch/create.h"
+#include "iubpatch/crc32.h"
 #include <gtest/gtest.h>
 #include "iubpatch/apply.h"
 #include "iubpatch/options.h"
@@ -10,7 +12,7 @@ namespace fs = std::filesystem;
 class ApplyTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        test_dir = fs::temp_directory_path() / "iubpatch_test";
+        test_dir = fs::temp_directory_path() / (std::string("iubpatch_apply_") + ::testing::UnitTest::GetInstance()->current_test_info()->name());
         fs::create_directories(test_dir);
     }
 
@@ -35,17 +37,61 @@ TEST_F(ApplyTest, CreateBackup) {
     PatchOptions opts;
     opts.create_backup = true;
     
-    auto backup_path = create_backup(source, opts);
+    auto backup_path = create_backup(source.string(), opts);
     ASSERT_TRUE(backup_path.is_ok());
     EXPECT_TRUE(fs::exists(backup_path.value()));
 }
 
-TEST_F(ApplyTest, VerifyOutput) {
-    auto file = test_dir / "test.bin";
-    create_test_file(file, "test data");
+TEST_F(ApplyTest, VerifyExactFileContents) {
+    const auto file = (test_dir / "target").string();
+    const Bytes expected(65537, 0);
+    ASSERT_TRUE(write_file(file, expected));
+    EXPECT_TRUE(verify_output(file, expected));
+    auto changed = expected;
+    changed.back() = 1;
+    EXPECT_EQ(verify_output(file, changed).error().code, ErrorCode::OutputMismatch);
+    EXPECT_EQ(verify_output(file, std::span(expected).first(65536)).error().code, ErrorCode::OutputMismatch);
+    ASSERT_TRUE(write_file(file, std::span(expected).first(65536)));
+    EXPECT_EQ(verify_output(file, expected).error().code, ErrorCode::OutputMismatch);
+    EXPECT_EQ(verify_output(file, {}).error().code, ErrorCode::OutputMismatch);
+    ASSERT_TRUE(write_file(file, {}));
+    EXPECT_TRUE(verify_output(file, {}));
+    EXPECT_FALSE(verify_output(file + ".missing", {}));
+    EXPECT_FALSE(verify_output(test_dir.string(), {}));
+}
 
-    Result<void> result = verify_output(file);
-    EXPECT_TRUE(result.is_ok());
+TEST_F(ApplyTest, VerifyPatchedOutputIsReadOnly) {
+    const auto source = (test_dir / "source").string();
+    const auto patch = (test_dir / "patch").string();
+    const auto output = (test_dir / "output").string();
+    const Bytes original{'A','B','C','D'}, expected{'A','X','C','D'};
+    ASSERT_TRUE(write_file(source, original));
+    for (auto format : {CreateOptions::Format::IPS, CreateOptions::Format::IPS32,
+                        CreateOptions::Format::UPS, CreateOptions::Format::BPS}) {
+        CreateOptions create;
+        create.format = format;
+        auto encoded = create_patch(original, expected, create);
+        ASSERT_TRUE(encoded);
+        ASSERT_TRUE(write_file(patch, encoded.value()));
+        EXPECT_EQ(detect_format(patch).value(), detect_format_from_memory(encoded.value()).value());
+        ASSERT_TRUE(write_file(output, expected));
+        PatchOptions options;
+        options.create_backup = true;
+        EXPECT_TRUE(verify_output(patch, source, output, options));
+        EXPECT_FALSE(fs::exists(source + ".bak"));
+        options.max_output_size = 1;
+        EXPECT_EQ(verify_output(patch, source, output, options).error().code, ErrorCode::PatchTooLarge);
+        ASSERT_TRUE(write_file(output, original));
+        EXPECT_EQ(verify_output(patch, source, output).error().code, ErrorCode::OutputMismatch);
+        EXPECT_EQ(read_file(output).value(), original);
+        EXPECT_EQ(read_file(source).value(), original);
+        if (format == CreateOptions::Format::UPS || format == CreateOptions::Format::BPS) {
+            encoded.value().back() ^= 1;
+            ASSERT_TRUE(write_file(patch, encoded.value()));
+            ASSERT_TRUE(write_file(output, expected));
+            EXPECT_EQ(verify_output(patch, source, output).error().code, ErrorCode::ChecksumMismatch);
+        }
+    }
 }
 
 TEST_F(ApplyTest, ValidatePatchChecksumMismatch) {
@@ -66,19 +112,10 @@ TEST_F(ApplyTest, ValidatePatchChecksumMismatch) {
     
     // SrcCRC - CRC32("test") = 0xD87F7E0C
     patch.insert(patch.end(), {0x0C, 0x7E, 0x7F, 0xD8});
-    // DstCRC - CRC32("best") = 0x66C1988C
-    patch.insert(patch.end(), {0x8C, 0x98, 0xC1, 0x66});
+    // DstCRC - CRC32("best") = 0xAD0D764F
+    patch.insert(patch.end(), {0x4F, 0x76, 0x0D, 0xAD});
     
     auto calc_crc = [](const std::vector<uint8_t>& data) -> uint32_t {
-        uint32_t crc = 0xFFFFFFFF;
-        for (uint8_t b : data) {
-            for (int i = 0; i < 8; i++) {
-                uint32_t mask = -(int)(crc & 1);
-                crc = (crc >> 1) ^ (0xEDB88320 & mask);
-            }
-            crc ^= b;
-        }
-        
         uint32_t c = 0xFFFFFFFF;
         for (uint8_t b : data) {
             c ^= b;
@@ -120,4 +157,68 @@ TEST_F(ApplyTest, ValidatePatchChecksumMismatch) {
     
     result = validate_patch(patch_path.string(), source_path.string(), opts);
     EXPECT_TRUE(result.is_ok()) << "Validation failed for correct file: " << (result.is_ok() ? "" : result.error().message);
+}
+
+TEST_F(ApplyTest, InPlaceBackupAndFailureCleanup) {
+    auto path = (test_dir / "rom").string();
+    auto patch = (test_dir / "edit.ips").string();
+    create_test_file(path, "AB");
+    create_test_file(path + ".tmp", "previous");
+    ASSERT_TRUE(write_file(patch, Bytes{'P','A','T','C','H',0,0,1,0,1,'X','E','O','F'}));
+    PatchOptions options;
+    options.create_backup = true;
+    ASSERT_TRUE(apply_patch(patch, path, path, options));
+    EXPECT_EQ(read_file(path).value(), (Bytes{'A','X'}));
+    EXPECT_EQ(read_file(path + ".bak").value(), (Bytes{'A','B'}));
+    ASSERT_FALSE(apply_patch_inplace(patch + ".missing", path, options));
+    EXPECT_EQ(read_file(path + ".tmp").value(), (Bytes{'p','r','e','v','i','o','u','s'}));
+    EXPECT_FALSE(apply_patch(patch, path, path + ".bak", options));
+    EXPECT_FALSE(validate_patch(patch, path + ".missing"));
+}
+
+TEST_F(ApplyTest, SeparateOutputBackupAndDryRun) {
+    auto src = (test_dir / "src").string();
+    auto patch = (test_dir / "edit.ips").string();
+    auto out = (test_dir / "dst").string();
+    create_test_file(src, "AB");
+    ASSERT_TRUE(write_file(patch, Bytes{'P','A','T','C','H','E','O','F',0,0,0}));
+    PatchOptions options;
+    options.create_backup = true;
+    EXPECT_TRUE(validate_patch(patch, src, options));
+    EXPECT_FALSE(fs::exists(src + ".bak"));
+    ASSERT_TRUE(apply_patch(patch, src, out, options));
+    EXPECT_TRUE(verify_output(patch, src, out));
+    EXPECT_TRUE(read_file(out).value().empty());
+    EXPECT_EQ(read_file(src + ".bak").value(), (Bytes{'A','B'}));
+}
+
+TEST_F(ApplyTest, SparseStagingPreservesDestinationOnVerificationFailure) {
+    const auto input = (test_dir / "source").string(), dest = (test_dir / "output").string();
+    Bytes source(128*1024, 91);
+    Bytes target = source;
+    target.front() ^= 31;
+    target.back() ^= 12;
+    ASSERT_TRUE(write_file(input, source));
+    for (auto fmt : {CreateOptions::Format::UPS, CreateOptions::Format::BPS, CreateOptions::Format::IPS32}) {
+        CreateOptions create;
+        create.format = fmt;
+        auto bytes = create_patch(source, target, create).value();
+        auto patch = load_patch_from_memory(bytes).value();
+        for (bool map : {true, false}) {
+            PatchOptions options;
+            options.use_mmap = map;
+            ASSERT_TRUE(patch->apply_to_file(input, dest, options));
+            EXPECT_EQ(read_file(dest).value(), target);
+            options.max_output_size = 10;
+            EXPECT_FALSE(patch->apply_to_file(input, dest, options));
+        }
+        if (fmt == CreateOptions::Format::IPS32) continue;
+        bytes[bytes.size()-8] ^= 1;
+        auto sum = calc_crc32(std::span(bytes).first(bytes.size()-4));
+        for (unsigned i = 0; i < 4; ++i) bytes[bytes.size()-4+i] = Byte(sum >> (8*i));
+        patch = load_patch_from_memory(bytes).value();
+        ASSERT_TRUE(write_file(dest, Bytes{42}));
+        EXPECT_EQ(patch->apply_to_file(input, dest).error().code, ErrorCode::ChecksumMismatch);
+        EXPECT_EQ(read_file(dest).value(), Bytes{42});
+    }
 }

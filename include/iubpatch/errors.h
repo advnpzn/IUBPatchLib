@@ -3,7 +3,7 @@
 #include <string>
 #include <system_error>
 #include <variant>
-#include <string_view>
+#include "iubpatch/api.h"
 #include <memory>
 
 namespace iubpatch {
@@ -37,17 +37,18 @@ enum class ErrorCode {
     
     // misc
     InvalidArgument,
-    UnknownError
+    UnknownError,
+    OutputMismatch
 };
 
-class PatchErrorCategory : public std::error_category {
+class IUBPATCH_API PatchErrorCategory : public std::error_category {
 public:
     const char* name() const noexcept override;
     std::string message(int ev) const override;
 };
 
-const std::error_category& patch_category();
-std::error_code make_error_code(ErrorCode e);
+IUBPATCH_API const std::error_category& patch_category();
+IUBPATCH_API std::error_code make_error_code(ErrorCode e);
 
 struct ErrorInfo {
     ErrorCode code;
@@ -88,6 +89,9 @@ public:
     const T& value() const & {
         return std::get<T>(data_); 
     }
+
+    T* operator->() { return std::addressof(value()); }
+    const T* operator->() const { return std::addressof(value()); }
 
     T&& value() && {
         return std::get<T>(std::move(data_)); 

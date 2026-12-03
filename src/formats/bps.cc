@@ -1,320 +1,232 @@
 #include "iubpatch/formats/bps.h"
-#include "iubpatch/io.h"
-#include "iubpatch/crc32.h"
-#include <cstdint>
+#include "binary.h"
+#include "../sparse_file.h"
 #include <cstring>
-#include <algorithm>
+
 
 namespace iubpatch {
-
-// BPS magic
-static constexpr char BPS_MAGIC[] = "BPS1";
-static constexpr std::size_t BPS_HEADER_SIZE = 4;
-
-static std::uint64_t decode_bps_num(const Bytes& data, std::size_t& offset) {
-    std::uint64_t value = 0;
-    std::uint64_t shift = 1;
-    
-    while (offset < data.size()) {
-        std::uint64_t byte = data[offset++];
-        value += (byte & 0x7F) * shift;
-        if (byte & 0x80) break;
-        shift <<= 7;
-        value += shift;
-    }
-    
-    return value;
-}
+using detail::View;
 
 class BPSPatch::Impl {
 public:
-    Bytes patch_data;
-    std::size_t src_size = 0;
-    std::size_t target_size = 0;
-    std::size_t metadata_size = 0;
-    std::string metadata_string;
-    std::uint32_t src_crc = 0;
-    std::uint32_t target_crc = 0;
-    std::uint32_t patch_crc = 0;
-    
-    enum class Action { SourceRead, TargetRead, SourceCopy, TargetCopy };
-    
-    struct Command {
-        Action action;
-        std::uint64_t length;
-        std::uint64_t offset_delta;
-    };
-    
+    enum Action { SourceRead, TargetRead, SourceCopy, TargetCopy };
+    struct Command { Action action; std::size_t length, from; };
+
+    std::size_t src_size = 0, target_size = 0;
+    std::string metadata;
     std::vector<Command> commands;
-    std::size_t data_offset = 0;
-    
-    Result<void> parse() {
-        if (patch_data.size() < BPS_HEADER_SIZE + 12) {
-            return ErrorInfo{ErrorCode::InvalidPatchFormat, "BPS patch too small"};
-        }
-        
-        if (std::memcmp(patch_data.data(), BPS_MAGIC, BPS_HEADER_SIZE) != 0) {
-            return ErrorInfo{ErrorCode::InvalidPatchHeader, "Invalid BPS header"};
-        }
-        
-        std::size_t offset = BPS_HEADER_SIZE;
-        
-        src_size = decode_bps_num(patch_data, offset);
-        target_size = decode_bps_num(patch_data, offset);
-        metadata_size = decode_bps_num(patch_data, offset);
-        
-        if (metadata_size > 0) {
-            if (offset + metadata_size > patch_data.size()) {
-                return ErrorInfo{ErrorCode::InvalidPatchFormat, "Metadata exceeds patch size"};
+    Bytes literals;
+    bool sparse = true;
+    detail::Checksums sums;
+    explicit Impl(View bytes) : sums(bytes) {}
+
+    Result<void> parse(View bytes) {
+        auto body = bytes.subspan(4, bytes.size() - 16);
+        detail::Cursor cursor(body);
+        std::size_t metadata_size;
+        if (!cursor.number(src_size) || !cursor.number(target_size) || !cursor.number(metadata_size) ||
+            metadata_size > cursor.remaining())
+            return ErrorInfo{ErrorCode::InvalidPatchFormat, "Invalid BPS header lengths"};
+        metadata.assign(reinterpret_cast<const char*>(body.data() + cursor.position()), metadata_size);
+        cursor.skip(metadata_size);
+
+        std::size_t out = 0, source_relative = 0, target_relative = 0;
+        while (cursor.remaining()) {
+            std::size_t encoded;
+            if (!cursor.number(encoded))
+                return ErrorInfo{ErrorCode::CorruptedPatchData, "Invalid BPS command"};
+            Command cmd{static_cast<Action>(encoded & 3), (encoded >> 2) + 1, out};
+            if (cmd.length > target_size - out)
+                return ErrorInfo{ErrorCode::InvalidPatchOffset, "BPS command exceeds target"};
+            if (cmd.action == TargetRead) {
+                auto start = cursor.position();
+                if (!cursor.skip(cmd.length))
+                    return ErrorInfo{ErrorCode::CorruptedPatchData, "Truncated BPS literal"};
+                cmd.from = literals.size();
+                auto data = body.subspan(start, cmd.length);
+                literals.insert(literals.end(), data.begin(), data.end());
+            } else if (cmd.action == SourceCopy || cmd.action == TargetCopy) {
+                if (!cursor.number(encoded))
+                    return ErrorInfo{ErrorCode::CorruptedPatchData, "Missing BPS copy offset"};
+                auto& relative = cmd.action == SourceCopy ? source_relative : target_relative;
+                const auto distance = encoded >> 1;
+                if (encoded & 1) {
+                    if (distance > relative)
+                        return ErrorInfo{ErrorCode::InvalidPatchOffset, "Negative BPS offset"};
+                    cmd.from = relative - distance;
+                } else {
+                    if (distance > SIZE_MAX - relative)
+                        return ErrorInfo{ErrorCode::InvalidPatchOffset, "BPS offset overflow"};
+                    cmd.from = relative + distance;
+                }
+                if (cmd.action == TargetCopy && cmd.from >= out)
+                    return ErrorInfo{ErrorCode::InvalidPatchOffset, "BPS copy precedes available output"};
+                if (cmd.length > SIZE_MAX - cmd.from)
+                    return ErrorInfo{ErrorCode::InvalidPatchOffset, "BPS copy end overflow"};
+                relative = cmd.from + cmd.length;
             }
-            metadata_string.assign(
-                reinterpret_cast<const char*>(&patch_data[offset]),
-                metadata_size
-            );
-            offset += metadata_size;
+            if ((cmd.action == SourceRead || cmd.action == SourceCopy) &&
+                (cmd.from > src_size || cmd.length > src_size - cmd.from))
+                return ErrorInfo{ErrorCode::InvalidPatchOffset, "BPS copy exceeds source"};
+            if (cmd.action == SourceCopy) cmd.action = SourceRead;
+            if (cmd.action == TargetCopy || (cmd.action == SourceRead && cmd.from != out))
+                sparse = false;
+            if (!commands.empty() && commands.back().action == cmd.action &&
+                cmd.action != TargetCopy && commands.back().from + commands.back().length == cmd.from)
+                commands.back().length += cmd.length;
+            else
+                commands.push_back(cmd);
+            out += cmd.length;
         }
-        
-        data_offset = offset;
-        
-        // parse until last 12 bytes
-        while (offset + 12 < patch_data.size()) {
-            std::uint64_t encoded = decode_bps_num(patch_data, offset);
-            
-            Command cmd;
-            cmd.action = static_cast<Action>(encoded & 3);
-            cmd.length = (encoded >> 2) + 1;
-            
-            if (cmd.action == Action::SourceCopy || cmd.action == Action::TargetCopy) {
-                cmd.offset_delta = decode_bps_num(patch_data, offset);
-            } else {
-                cmd.offset_delta = 0;
-            }
-            
-            commands.push_back(cmd);
-        }
-        
-        if (patch_data.size() < 12) {
-            return ErrorInfo{ErrorCode::InvalidPatchFormat, "Missing checksums"};
-        }
-        
-        std::size_t crc_offset = patch_data.size() - 12;
-        std::memcpy(&src_crc, &patch_data[crc_offset], 4);
-        std::memcpy(&target_crc, &patch_data[crc_offset + 4], 4);
-        std::memcpy(&patch_crc, &patch_data[crc_offset + 8], 4);
-        
-        return Result<void>{};
+        sparse = sparse && src_size == target_size && target_size >= 65536 &&
+                 commands.size() <= 256 && literals.size() <= target_size / 32;
+        if (out != target_size)
+            return ErrorInfo{ErrorCode::InvalidPatchFormat, "BPS commands do not fill target"};
+        return {};
     }
 };
 
-BPSPatch::BPSPatch() : impl_(std::make_unique<Impl>()) {}
+BPSPatch::BPSPatch(View bytes) : impl_(std::make_unique<Impl>(bytes)) {}
 BPSPatch::~BPSPatch() = default;
 
-Result<std::unique_ptr<BPSPatch>> BPSPatch::load(const Bytes& patch_data) {
-    if (patch_data.size() < BPS_HEADER_SIZE + 12) {
-        return ErrorInfo{ErrorCode::InvalidPatchFormat, "BPS patch too small"};
-    }
-    
-    if (std::memcmp(patch_data.data(), BPS_MAGIC, BPS_HEADER_SIZE) != 0) {
+Result<std::unique_ptr<BPSPatch>> BPSPatch::load(const Bytes& data) {
+    return load_view(data);
+}
+
+Result<std::unique_ptr<BPSPatch>> BPSPatch::load_view(View data) try {
+    if (!detail::starts_with(data, "BPS1") || data.size() < 19)
         return ErrorInfo{ErrorCode::InvalidPatchHeader, "Invalid BPS header"};
-    }
-    
-    auto patch = std::unique_ptr<BPSPatch>(new BPSPatch());
-    patch->impl_->patch_data = patch_data;
-    
-    auto parse_result = patch->impl_->parse();
-    if (!parse_result.is_ok()) {
-        return parse_result.error();
-    }
-    
+    auto patch = std::unique_ptr<BPSPatch>(new BPSPatch(data));
+    auto result = patch->impl_->parse(data);
+    if (!result) return result.error();
     return patch;
+} catch (const std::bad_alloc&) {
+    return ErrorInfo{ErrorCode::OutOfMemory, "Cannot allocate patch records"};
+} catch (const std::length_error&) {
+    return ErrorInfo{ErrorCode::PatchTooLarge, "Too many patch records"};
 }
 
 Result<std::unique_ptr<BPSPatch>> BPSPatch::load_from_file(const std::string& path) {
-    auto data_result = read_file(path);
-    if (!data_result) {
-        return data_result.error();
-    }
-    return load(data_result.value());
+    auto data = read_file(path);
+    if (!data) return data.error();
+    return load(data.value());
 }
 
 Result<PatchMetadata> BPSPatch::get_metadata() const {
-    PatchMetadata metadata;
-    metadata.format = Format::BPS;
-    metadata.has_checksums = true;
-    metadata.src_size = impl_->src_size;
-    metadata.target_size = impl_->target_size;
-    metadata.source_checksum = impl_->src_crc;
-    metadata.target_checksum = impl_->target_crc;
-    
-    return metadata;
+    PatchMetadata result;
+    result.format = Format::BPS;
+    result.src_size = impl_->src_size;
+    result.target_size = impl_->target_size;
+    result.minimum_target_size = impl_->target_size;
+    result.has_checksums = true;
+    result.source_checksum = impl_->sums.source;
+    result.target_checksum = impl_->sums.target;
+    return result;
 }
 
 Result<Bytes> BPSPatch::apply(const Bytes& source, const PatchOptions& options) const {
+    return apply_view(source, options);
+}
 
-    if (source.size() != impl_->src_size) {
-        return ErrorInfo{ErrorCode::SourceSizeMismatch, 
-            "Source size mismatch: expected " + std::to_string(impl_->src_size) +
-            ", got " + std::to_string(source.size())};
-    }
-    
-    if (options.verify_checksums) {
-        std::uint32_t actual_src_crc = calc_crc32(source);
-        if (actual_src_crc != impl_->src_crc) {
-            return ErrorInfo{ErrorCode::ChecksumMismatch, 
-                "Source CRC32 mismatch: expected " + std::to_string(impl_->src_crc) +
-                ", got " + std::to_string(actual_src_crc)};
-        }
-    }
-    
+Result<Bytes> BPSPatch::apply_view(View source, const PatchOptions& options) const {
+    auto checked = detail::check_input(source, options, impl_->src_size, impl_->sums);
+    if (!checked) return checked.error();
+    const auto size = impl_->target_size;
     Bytes output;
-    output.reserve(impl_->target_size);
-    
-    std::size_t source_rel_offset = 0;
-    std::size_t target_rel_offset = 0;
-    std::size_t patch_data_offset = impl_->data_offset;
-    
+    if (size > output.max_size() || (options.max_output_size && size > options.max_output_size))
+        return ErrorInfo{ErrorCode::PatchTooLarge, "Target exceeds output size limit"};
+    try {
+        output.reserve(size);
+        detail::advise_large_output(output, size);
+    } catch (const std::bad_alloc&) {
+        return ErrorInfo{ErrorCode::OutOfMemory, "Cannot allocate target"};
+    }
+    std::size_t hashed = 0;
+    std::uint32_t state = ~0u;
     for (const auto& cmd : impl_->commands) {
-        switch (cmd.action) {
-            case Impl::Action::SourceRead: {
-                if (source_rel_offset + cmd.length > source.size()) {
-                    return ErrorInfo{ErrorCode::InvalidPatchFormat, "SourceRead exceeds source size"};
-                }
-                output.insert(output.end(), 
-                    source.begin() + source_rel_offset,
-                    source.begin() + source_rel_offset + cmd.length);
-                source_rel_offset += cmd.length;
-                break;
+        if (cmd.action == Impl::TargetCopy) {
+            const auto pos = output.size();
+            output.resize(pos + cmd.length);
+            auto* dst = output.data() + pos;
+            std::size_t copied = std::min(pos - cmd.from, cmd.length);
+            std::memcpy(dst, output.data() + cmd.from, copied);
+            while (copied < cmd.length) {
+                const auto chunk = std::min(copied, cmd.length - copied);
+                std::memcpy(dst + copied, dst, chunk);
+                copied += chunk;
             }
-            
-            case Impl::Action::TargetRead: {
-                if (patch_data_offset + cmd.length > impl_->patch_data.size() - 12) {
-                    return ErrorInfo{ErrorCode::InvalidPatchFormat, "TargetRead exceeds patch data"};
-                }
-                output.insert(output.end(),
-                    impl_->patch_data.begin() + patch_data_offset,
-                    impl_->patch_data.begin() + patch_data_offset + cmd.length);
-                patch_data_offset += cmd.length;
-                break;
-            }
-            
-            case Impl::Action::SourceCopy: {
-                std::int64_t offset = static_cast<std::int64_t>(source_rel_offset) + 
-                                     ((cmd.offset_delta & 1) ? -static_cast<std::int64_t>(cmd.offset_delta >> 1) 
-                                                              : static_cast<std::int64_t>(cmd.offset_delta >> 1));
-                if (offset < 0 || static_cast<std::size_t>(offset) + cmd.length > source.size()) {
-                    return ErrorInfo{ErrorCode::InvalidPatchFormat, "SourceCopy offset out of bounds"};
-                }
-                source_rel_offset = offset;
-                output.insert(output.end(),
-                    source.begin() + offset,
-                    source.begin() + offset + cmd.length);
-                source_rel_offset += cmd.length;
-                break;
-            }
-            
-            case Impl::Action::TargetCopy: {
-                std::int64_t offset = static_cast<std::int64_t>(target_rel_offset) + 
-                                     ((cmd.offset_delta & 1) ? -static_cast<std::int64_t>(cmd.offset_delta >> 1) 
-                                                              : static_cast<std::int64_t>(cmd.offset_delta >> 1));
-                if (offset < 0 || static_cast<std::size_t>(offset) >= output.size()) {
-                    return ErrorInfo{ErrorCode::InvalidPatchFormat, "TargetCopy offset out of bounds"};
-                }
-
-                target_rel_offset = offset;
-
-                for (std::uint64_t i = 0; i < cmd.length; ++i) {
-                    if (static_cast<std::size_t>(offset + i) >= output.size()) {
-                        return ErrorInfo{ErrorCode::InvalidPatchFormat, "TargetCopy exceeds output size"};
-                    }
-                    output.push_back(output[offset + i]);
-                }
-                target_rel_offset += cmd.length;
-                break;
-            }
+        } else {
+            const View input = cmd.action == Impl::TargetRead ? View(impl_->literals) : source;
+            if (cmd.from > input.size() || cmd.length > input.size() - cmd.from)
+                return ErrorInfo{ErrorCode::SourceSizeMismatch, "BPS command exceeds actual source"};
+            const auto bytes = input.subspan(cmd.from, cmd.length);
+            output.insert(output.end(), bytes.begin(), bytes.end());
+        }
+        if (options.verify_checksums && output.size() - hashed >= 65536) {
+            state = detail::update_crc(state, View(output).subspan(hashed));
+            hashed = output.size();
         }
     }
-    
-    if (output.size() != impl_->target_size) {
-        return ErrorInfo{ErrorCode::InvalidPatchFormat,
-            "Output size mismatch: expected " + std::to_string(impl_->target_size) +
-            ", got " + std::to_string(output.size())};
-    }
-    
-    if (options.verify_checksums) {
-        std::uint32_t actual_target_crc = calc_crc32(output);
-        if (actual_target_crc != impl_->target_crc) {
-            return ErrorInfo{ErrorCode::ChecksumMismatch,
-                "Target CRC32 mismatch: expected " + std::to_string(impl_->target_crc) +
-                ", got " + std::to_string(actual_target_crc)};
-        }
-    }
-    
+    if (options.verify_checksums &&
+        ~detail::update_crc(state, View(output).subspan(hashed)) != impl_->sums.target)
+        return ErrorInfo{ErrorCode::ChecksumMismatch, "Target CRC32 mismatch"};
     return output;
 }
 
-Result<void> BPSPatch::apply_to_file( const std::string& source_path, const std::string& output_path, const PatchOptions& options) const {
-    
-    auto source_result = read_file(source_path);
-    if (!source_result) {
-        return source_result.error();
+Result<void> BPSPatch::apply_to_file(const std::string& source, const std::string& output,
+                                     const PatchOptions& options) const {
+#ifdef __linux__
+    if (!options.create_backup && options.validate_src_size && !options.allow_size_mismatch &&
+        impl_->sparse) {
+        auto reader = open_file_reader(source, options);
+        if (!reader) return reader.error();
+        auto size = reader.value()->size();
+        if (!size) return size.error();
+        View input(reader.value()->data(), size.value());
+        auto valid = detail::check_input(input, options, impl_->src_size, impl_->sums);
+        if (!valid) return valid;
+        const auto target = impl_->target_size;
+        return detail::stage_image(output, *reader.value(), input, target, options,
+            [&](int fd, View source_bytes) -> Result<void> {
+                std::size_t pos = 0;
+                auto crc = impl_->sums.source;
+                std::array<Byte, 4096> diff;
+                for (const auto& cmd : impl_->commands) {
+                    if (cmd.action == Impl::TargetRead) {
+                        auto bytes = View(impl_->literals).subspan(cmd.from, cmd.length);
+                        if (options.verify_checksums) {
+                            std::uint32_t state = 0;
+                            for (std::size_t i = 0; i < bytes.size(); i += diff.size()) {
+                                auto count = std::min(diff.size(), bytes.size() - i);
+                                for (std::size_t j = 0; j < count; ++j)
+                                    diff[j] = source_bytes[pos+i+j] ^ bytes[i+j];
+                                state = detail::update_crc(state, View(diff).first(count));
+                            }
+                            crc ^= detail::shift_crc(state, target-pos-cmd.length);
+                        }
+                        auto written = detail::write_extent(fd, pos, bytes);
+                        if (!written) return written;
+                    }
+                    pos += cmd.length;
+                }
+                if (options.verify_checksums && crc != impl_->sums.target)
+                    return ErrorInfo{ErrorCode::ChecksumMismatch, "Target CRC32 mismatch"};
+                return {};
+            });
     }
-    
-    auto patched_result = apply(source_result.value(), options);
-    if (!patched_result) {
-        return patched_result.error();
-    }
-    
-    auto& patched_data = patched_result.value();
-    return write_file(output_path, std::span<const Byte>(patched_data.data(), patched_data.size()));
+#endif
+    return Patch::apply_to_file(source, output, options);
 }
 
-Result<void> BPSPatch::validate() const {
-    if (impl_->patch_data.size() < BPS_HEADER_SIZE + 12) {
-        return ErrorInfo{ErrorCode::InvalidPatchFormat, "BPS patch too small"};
-    }
-    
-    if (std::memcmp(impl_->patch_data.data(), BPS_MAGIC, BPS_HEADER_SIZE) != 0) {
-        return ErrorInfo{ErrorCode::InvalidPatchHeader, "Invalid BPS header"};
-    }
-    
-    Bytes data_to_check(impl_->patch_data.begin(), impl_->patch_data.end() - 4);
-    std::uint32_t calculated_crc = calc_crc32(data_to_check);
-    
-    if (calculated_crc != impl_->patch_crc) {
-        return ErrorInfo{ErrorCode::ChecksumMismatch,
-            "Patch CRC32 mismatch: expected " + std::to_string(impl_->patch_crc) +
-            ", got " + std::to_string(calculated_crc)};
-    }
-    
-    return Result<void>{};
-}
-
-Result<std::string> BPSPatch::get_metadata_string() const {
-    return impl_->metadata_string;
-}
+Result<void> BPSPatch::validate() const { return impl_->sums.validate(); }
+Result<std::string> BPSPatch::get_metadata_string() const { return impl_->metadata; }
 
 Result<void> BPSPatch::verify_checksums(const Bytes& source, const Bytes& target) const {
-
-    std::uint32_t src_crc = calc_crc32(source);
-    if (src_crc != impl_->src_crc) {
-        return ErrorInfo{ErrorCode::ChecksumMismatch,
-            "Source CRC32 mismatch: expected " + std::to_string(impl_->src_crc) +
-            ", got " + std::to_string(src_crc)};
-    }
-    
-    std::uint32_t target_crc = calc_crc32(target);
-    if (target_crc != impl_->target_crc) {
-        return ErrorInfo{ErrorCode::ChecksumMismatch,
-            "Target CRC32 mismatch: expected " + std::to_string(impl_->target_crc) +
-            ", got " + std::to_string(target_crc)};
-    }
-    
-    return Result<void>{};
+    return detail::verify_checksums(source, target, impl_->src_size, impl_->target_size, impl_->sums);
 }
 
 bool is_bps_format(const Bytes& data) {
-    return data.size() >= BPS_HEADER_SIZE && 
-           std::memcmp(data.data(), BPS_MAGIC, BPS_HEADER_SIZE) == 0;
+    return data.size() >= 4 && std::memcmp(data.data(), "BPS1", 4) == 0;
 }
 
 } // namespace iubpatch

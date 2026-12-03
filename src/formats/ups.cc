@@ -1,231 +1,220 @@
 #include "iubpatch/formats/ups.h"
-#include "iubpatch/io.h"
-#include "iubpatch/crc32.h"
-#include <cstdint>
+#include "binary.h"
+#include "../sparse_file.h"
 #include <cstring>
-#include <algorithm>
+
 
 namespace iubpatch {
+using detail::View;
 
-// UPS magic
-static constexpr char UPS_MAGIC[] = "UPS1";
-static constexpr std::size_t UPS_HEADER_SIZE = 4;
-
-static std::uint64_t decode_variable_len(const Bytes& data, std::size_t& offset) {
-    std::uint64_t value = 0;
-    std::uint64_t shift = 1;
-    
-    while (offset < data.size()) {
-        std::uint64_t byte = data[offset++];
-        value += (byte & 0x7F) * shift;
-        if (byte & 0x80) break;
-        shift <<= 7;
-        value += shift;
+namespace {
+template<class Visitor>
+Result<void> visit_runs(View body, detail::Cursor& cursor, std::size_t limit, Visitor visit) {
+    std::size_t offset = 0;
+    while (cursor.remaining()) {
+        std::size_t delta;
+        if (!cursor.number(delta) || offset > limit || delta > limit - offset)
+            return ErrorInfo{ErrorCode::InvalidPatchOffset, "Invalid UPS run offset"};
+        offset += delta;
+        auto data = body.subspan(cursor.position());
+        const auto* end = data.empty() ? nullptr :
+            static_cast<const Byte*>(std::memchr(data.data(), 0, data.size()));
+        if (!end)
+            return ErrorInfo{ErrorCode::CorruptedPatchData, "Unterminated UPS run"};
+        const auto length = static_cast<std::size_t>(end - data.data());
+        if (length > limit - offset)
+            return ErrorInfo{ErrorCode::InvalidPatchOffset, "UPS run exceeds file sizes"};
+        visit(offset, data.first(length));
+        cursor.skip(length + 1);
+        offset += length;
+        if (cursor.remaining()) {
+            if (offset >= limit)
+                return ErrorInfo{ErrorCode::InvalidPatchOffset, "UPS run beyond end"};
+            ++offset; // The terminator consumes one unchanged byte.
+        }
     }
-    
-    return value;
+    return {};
+}
+}
+
+Result<Bytes> detail::apply_ups_view(View patch, View source, const PatchOptions& options) {
+    if (patch.size() < 18)
+        return ErrorInfo{ErrorCode::InvalidPatchHeader, "Invalid UPS header"};
+    Checksums sums(patch);
+    const auto body = patch.subspan(4, patch.size() - 16);
+    Cursor cursor(body);
+    std::size_t source_size, size;
+    if (!cursor.number(source_size) || !cursor.number(size))
+        return ErrorInfo{ErrorCode::InvalidPatchFormat, "Invalid UPS sizes"};
+    auto checked = check_input(source, options, source_size, sums);
+    if (!checked) return checked.error();
+    if (size > source.size() && size - source.size() > patch.size()) {
+        auto scan = cursor;
+        checked = visit_runs(body, scan, std::max(source_size, size), [](std::size_t, View) {});
+        if (!checked) return checked.error();
+    }
+    auto out = allocate_output(size, options, source);
+    if (!out) return out;
+
+    // Keep algebraic verification bounded even when a tiny mask contains many short runs.
+    bool sparse = options.verify_checksums && source_size == size && source.size() == size &&
+                  size >= 65536 && cursor.remaining() <= size / 32;
+    unsigned changes = 0;
+    auto crc = sums.source;
+    auto* target = out.value().data();
+    checked = visit_runs(body, cursor, std::max(source_size, size), [&](std::size_t at, View data) {
+        if (at >= size) return;
+        const auto count = std::min(data.size(), size - at);
+        for (std::size_t i = 0; i < count; ++i) target[at+i] ^= data[i];
+        if (sparse) {
+            if (++changes > 128) sparse = false;
+            else crc ^= shift_crc(update_crc(0, data), size - at - count);
+        }
+    });
+    if (!checked) return checked.error();
+    if (options.verify_checksums && (sparse ? crc : checksum(out.value())) != sums.target)
+        return ErrorInfo{ErrorCode::ChecksumMismatch, "Target CRC32 mismatch"};
+    return out;
 }
 
 class UPSPatch::Impl {
 public:
-    Bytes patch_data;
-    std::size_t src_size = 0;
-    std::size_t target_size = 0;
-    std::uint32_t src_crc = 0;
-    std::uint32_t target_crc = 0;
-    std::uint32_t patch_crc = 0;
-    
-    struct XORBlock {
-        std::size_t offset;
-        Bytes data;
-    };
-    std::vector<XORBlock> blocks;
-    
-    Result<void> parse() {
-        blocks.clear();
-        
-        if (patch_data.size() < UPS_HEADER_SIZE + 12) {
-            return ErrorInfo{ErrorCode::InvalidPatchFormat, "UPS patch too small"};
-        }
-        
-        std::size_t offset = UPS_HEADER_SIZE;
-        
-        src_size = decode_variable_len(patch_data, offset);
-        target_size = decode_variable_len(patch_data, offset);
-        
-        std::size_t file_offset = 0;
-        while (offset + 12 < patch_data.size()) {
+    struct Run { std::size_t offset, start, length; };
+    std::vector<Run> runs;
+    std::size_t src_size = 0, target_size = 0;
+    Bytes differences;
+    detail::Checksums sums;
+    explicit Impl(View bytes) : sums(bytes) {}
 
-            std::uint64_t relative_offset = decode_variable_len(patch_data, offset);
-            file_offset += relative_offset;
-            
-            XORBlock block;
-            block.offset = file_offset;
-            
-            while (offset < patch_data.size() - 12) {
-                Byte b = patch_data[offset++];
-                if (b == 0x00) break;
-                block.data.push_back(b);
-                file_offset++;
-            }
-            
-            if (!block.data.empty()) {
-                blocks.push_back(std::move(block));
-            }
+    bool sparse() const {
+        return target_size == src_size && target_size >= 65536 &&
+               runs.size() <= 128 && differences.size() <= target_size / 32;
+    }
+    Result<void> check_sparse_target() const {
+        auto crc = sums.source;
+        for (const auto& run : runs) {
+            const auto diff = View(differences).subspan(run.start, run.length);
+            crc ^= detail::shift_crc(detail::update_crc(0, diff), target_size - run.offset - run.length);
         }
-        
-        if (patch_data.size() >= 12) {
-            std::size_t crc_offset = patch_data.size() - 12;
-            src_crc = *reinterpret_cast<const std::uint32_t*>(&patch_data[crc_offset]);
-            target_crc = *reinterpret_cast<const std::uint32_t*>(&patch_data[crc_offset + 4]);
-            patch_crc = *reinterpret_cast<const std::uint32_t*>(&patch_data[crc_offset + 8]);
-        }
-        
-        return Result<void>{};
+        if (crc != sums.target) return ErrorInfo{ErrorCode::ChecksumMismatch, "Target CRC32 mismatch"};
+        return {};
+    }
+    Result<void> parse(View bytes) {
+        auto body = bytes.subspan(4, bytes.size() - 16);
+        detail::Cursor cursor(body);
+        if (!cursor.number(src_size) || !cursor.number(target_size))
+            return ErrorInfo{ErrorCode::InvalidPatchFormat, "Invalid UPS sizes"};
+        return visit_runs(body, cursor, std::max(src_size, target_size), [&](std::size_t at, View data) {
+            runs.push_back({at, differences.size(), data.size()});
+            differences.insert(differences.end(), data.begin(), data.end());
+        });
     }
 };
 
-UPSPatch::UPSPatch() : impl_(std::make_unique<Impl>()) {}
+UPSPatch::UPSPatch(View bytes) : impl_(std::make_unique<Impl>(bytes)) {}
 UPSPatch::~UPSPatch() = default;
 
-Result<std::unique_ptr<UPSPatch>> UPSPatch::load(const Bytes& patch_data) {
+Result<std::unique_ptr<UPSPatch>> UPSPatch::load(const Bytes& data) {
+    return load_view(data);
+}
 
-    if (patch_data.size() < UPS_HEADER_SIZE + 12) {
-        return ErrorInfo{ErrorCode::InvalidPatchFormat, "UPS patch too small"};
-    }
-    
-    if (std::memcmp(patch_data.data(), UPS_MAGIC, UPS_HEADER_SIZE) != 0) {
+Result<std::unique_ptr<UPSPatch>> UPSPatch::load_view(View data) try {
+    if (!detail::starts_with(data, "UPS1") || data.size() < 18)
         return ErrorInfo{ErrorCode::InvalidPatchHeader, "Invalid UPS header"};
-    }
-    
-    auto patch = std::unique_ptr<UPSPatch>(new UPSPatch());
-    patch->impl_->patch_data = patch_data;
-    
-    auto parse_result = patch->impl_->parse();
-    if (!parse_result) {
-        return parse_result.error();
-    }
-    
+    auto patch = std::unique_ptr<UPSPatch>(new UPSPatch(data));
+    auto parsed = patch->impl_->parse(data);
+    if (!parsed) return parsed.error();
     return patch;
+} catch (const std::bad_alloc&) {
+    return ErrorInfo{ErrorCode::OutOfMemory, "Cannot allocate patch records"};
+} catch (const std::length_error&) {
+    return ErrorInfo{ErrorCode::PatchTooLarge, "Too many patch records"};
 }
 
 Result<std::unique_ptr<UPSPatch>> UPSPatch::load_from_file(const std::string& path) {
-    auto data_result = read_file(path);
-
-    if (!data_result) {
-        return data_result.error();
-    }
-
-    return load(data_result.value());
+    auto data = read_file(path);
+    if (!data) return data.error();
+    return load(data.value());
 }
 
 Result<PatchMetadata> UPSPatch::get_metadata() const {
-    PatchMetadata metadata;
-    metadata.format = Format::UPS;
-    metadata.has_checksums = true;
-    metadata.src_size = impl_->src_size;
-    metadata.target_size = impl_->target_size;
-    metadata.source_checksum = impl_->src_crc;
-    metadata.target_checksum = impl_->target_crc;
-    
-    return metadata;
+    PatchMetadata result;
+    result.format = Format::UPS;
+    result.src_size = impl_->src_size;
+    result.target_size = impl_->target_size;
+    result.minimum_target_size = impl_->target_size;
+    result.has_checksums = true;
+    result.source_checksum = impl_->sums.source;
+    result.target_checksum = impl_->sums.target;
+    return result;
 }
 
 Result<Bytes> UPSPatch::apply(const Bytes& source, const PatchOptions& options) const {
+    return apply_view(source, options);
+}
 
+Result<Bytes> UPSPatch::apply_view(View source, const PatchOptions& options) const {
+    auto checked = detail::check_input(source, options, impl_->src_size, impl_->sums);
+    if (!checked) return checked.error();
+    auto result = detail::allocate_output(impl_->target_size, options, source);
+    if (!result) return result;
+    auto& output = result.value();
+    for (const auto& run : impl_->runs) {
+        if (run.offset >= output.size()) break; // UPS also records changes in a truncated tail.
+        const auto count = std::min(run.length, output.size() - run.offset);
+        for (std::size_t i = 0; i < count; ++i)
+            output[run.offset + i] ^= impl_->differences[run.start + i];
+    }
     if (options.verify_checksums) {
-        if (source.size() != impl_->src_size) {
-            return ErrorInfo{ErrorCode::SourceSizeMismatch, 
-                "Source size mismatch: expected " + std::to_string(impl_->src_size) + 
-                ", got " + std::to_string(source.size())};
-        }
-        
-        auto src_crc = calc_crc32(source);
-        if (src_crc != impl_->src_crc) {
-            return ErrorInfo{ErrorCode::ChecksumMismatch, "Source CRC32 mismatch"};
-        }
+        auto valid = (source.size() == impl_->src_size && impl_->sparse()) ?
+            impl_->check_sparse_target() : detail::check_target(output, impl_->sums);
+        if (!valid) return valid.error();
     }
-    
-    Bytes output;
-    std::size_t max_size = std::max(source.size(), impl_->target_size);
-    output.resize(max_size);
-    
-    std::copy(source.begin(), source.end(), output.begin());
-    
-    for (const auto& block : impl_->blocks) {
-        for (std::size_t i = 0; i < block.data.size() && (block.offset + i) < output.size(); ++i) {
-            output[block.offset + i] ^= block.data[i];
-        }
-    }
-    
-    output.resize(impl_->target_size);
-    
-    if (options.verify_checksums) {
-        auto target_crc = calc_crc32(output);
-        if (target_crc != impl_->target_crc) {
-            return ErrorInfo{ErrorCode::ChecksumMismatch, "Target CRC32 mismatch"};
-        }
-    }
-    
-    return output;
+    return result;
 }
 
-Result<void> UPSPatch::apply_to_file(
-    const std::string& source_path,
-    const std::string& output_path,
-    const PatchOptions& options
-) const {
-
-    auto source_result = read_file(source_path);
-    if (!source_result) {
-        return source_result.error();
+Result<void> UPSPatch::apply_to_file(const std::string& source, const std::string& output,
+                                     const PatchOptions& options) const {
+#ifdef __linux__
+    if (!options.create_backup && options.validate_src_size && !options.allow_size_mismatch &&
+        impl_->sparse()) {
+        auto reader = open_file_reader(source, options);
+        if (!reader) return reader.error();
+        auto size = reader.value()->size();
+        if (!size) return size.error();
+        View input(reader.value()->data(), size.value());
+        auto valid = detail::check_input(input, options, impl_->src_size, impl_->sums);
+        if (!valid) return valid;
+        if (options.verify_checksums) {
+            valid = impl_->check_sparse_target();
+            if (!valid) return valid;
+        }
+        const auto target = impl_->target_size;
+        return detail::stage_image(output, *reader.value(), input, target, options,
+            [&](int fd, View source_bytes) -> Result<void> {
+                std::array<Byte, 4096> buffer;
+                for (const auto& run : impl_->runs) {
+                    for (std::size_t i = 0; i < run.length; i += buffer.size()) {
+                        const auto count = std::min(buffer.size(), run.length - i);
+                        for (std::size_t j = 0; j < count; ++j)
+                            buffer[j] = source_bytes[run.offset+i+j] ^ impl_->differences[run.start+i+j];
+                        auto written = detail::write_extent(fd, run.offset+i, View(buffer).first(count));
+                        if (!written) return written;
+                    }
+                }
+                return {};
+            });
     }
-    
-    auto patched_result = apply(source_result.value(), options);
-    if (!patched_result) {
-        return patched_result.error();
-    }
-    
-    auto& patched_data = patched_result.value();
-    return write_file(output_path, std::span<const Byte>(patched_data.data(), patched_data.size()));
+#endif
+    return Patch::apply_to_file(source, output, options);
 }
 
-Result<void> UPSPatch::validate() const {
-    if (impl_->patch_data.size() < UPS_HEADER_SIZE + 12) {
-        return ErrorInfo{ErrorCode::InvalidPatchFormat, "UPS patch too small"};
-    }
-    
-    if (std::memcmp(impl_->patch_data.data(), UPS_MAGIC, UPS_HEADER_SIZE) != 0) {
-        return ErrorInfo{ErrorCode::InvalidPatchHeader, "Invalid UPS header"};
-    }
-    
-    Bytes patch_without_crc(impl_->patch_data.begin(), impl_->patch_data.end() - 4);
-    auto calculated_crc = calc_crc32(patch_without_crc);
-    
-    if (calculated_crc != impl_->patch_crc) {
-        return ErrorInfo{ErrorCode::ChecksumMismatch, "Patch CRC32 mismatch"};
-    }
-    
-    return Result<void>{};
-}
-
+Result<void> UPSPatch::validate() const { return impl_->sums.validate(); }
 Result<void> UPSPatch::verify_checksums(const Bytes& source, const Bytes& target) const {
-    auto src_crc = calc_crc32(source);
-    if (src_crc != impl_->src_crc) {
-        return ErrorInfo{ErrorCode::ChecksumMismatch, "Source CRC32 mismatch"};
-    }
-    
-    auto target_crc = calc_crc32(target);
-    if (target_crc != impl_->target_crc) {
-        return ErrorInfo{ErrorCode::ChecksumMismatch, "Target CRC32 mismatch"};
-    }
-    
-    return Result<void>{};
+    return detail::verify_checksums(source, target, impl_->src_size, impl_->target_size, impl_->sums);
 }
 
 bool is_ups_format(const Bytes& data) {
-    return data.size() >= UPS_HEADER_SIZE && 
-           std::memcmp(data.data(), UPS_MAGIC, UPS_HEADER_SIZE) == 0;
+    return data.size() >= 4 && std::memcmp(data.data(), "UPS1", 4) == 0;
 }
-
 } // namespace iubpatch

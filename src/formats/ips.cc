@@ -1,202 +1,233 @@
 #include "iubpatch/formats/ips.h"
-#include "iubpatch/io.h"
+#include "binary.h"
+#include "../sparse_file.h"
 #include <cstring>
+#include <optional>
 
 namespace iubpatch {
+using detail::View;
 
-// IPS magic and constants
-static constexpr char IPS_MAGIC[] = "PATCH";
-static constexpr char IPS_EOF[] = "EOF";
-static constexpr std::size_t IPS_HEADER_SIZE = 5;
-static constexpr std::size_t IPS_EOF_SIZE = 3;
-static constexpr std::size_t IPS_RECORD_HEADER_SIZE = 5;
+namespace {
+template<class Visitor>
+Result<void> visit_records(View bytes, bool wide, std::size_t& extent,
+                           std::optional<std::size_t>& final_size, Visitor visit) {
+    const unsigned width = wide ? 4 : 3;
+    const std::size_t marker = wide ? 0x45454f46 : 0x454f46;
+    std::size_t pos = 5;
+    auto address = [&] {
+        std::size_t value = (std::size_t(bytes[pos]) << 16) | (std::size_t(bytes[pos+1]) << 8) | bytes[pos+2];
+        pos += 3;
+        if (wide) value = (value << 8) | bytes[pos++];
+        return value;
+    };
+    auto length = [&] {
+        const std::size_t value = (unsigned(bytes[pos]) << 8) | bytes[pos+1];
+        pos += 2;
+        return value;
+    };
+    while (bytes.size() - pos >= width) {
+        const auto offset = address();
+        if (offset == marker) {
+            if (bytes.size() - pos == width) final_size = address();
+            if (pos != bytes.size())
+                return ErrorInfo{ErrorCode::CorruptedPatchData, "Invalid IPS size trailer"};
+            return {};
+        }
+        if (bytes.size() - pos < 2)
+            return ErrorInfo{ErrorCode::CorruptedPatchData, "Missing IPS record length"};
+        auto count = length();
+        View literal;
+        Byte fill = 0;
+        if (!count) {
+            if (bytes.size() - pos < 3)
+                return ErrorInfo{ErrorCode::CorruptedPatchData, "Truncated IPS fill"};
+            count = length();
+            fill = bytes[pos++];
+        } else {
+            if (count > bytes.size() - pos)
+                return ErrorInfo{ErrorCode::CorruptedPatchData, "Truncated IPS literal"};
+            literal = bytes.subspan(pos, count);
+            pos += count;
+        }
+        if (count > SIZE_MAX - offset)
+            return ErrorInfo{ErrorCode::InvalidPatchOffset, "IPS record exceeds address space"};
+        extent = std::max(extent, offset + count);
+        visit(offset, count, literal, fill);
+    }
+    return ErrorInfo{ErrorCode::CorruptedPatchData, "Missing IPS end marker"};
+}
+}
+
+Result<Bytes> detail::apply_ips_view(View patch, View source, const PatchOptions& options) {
+    const bool wide = starts_with(patch, "IPS32");
+    const std::string_view marker = wide ? "EEOF" : "EOF";
+    const auto width = marker.size();
+    const bool ends_in_marker = patch.size() >= 5+width && starts_with(patch.last(width), marker);
+    const bool has_trailer = patch.size() >= 5+2*width && starts_with(patch.last(2*width), marker);
+    std::optional<std::size_t> final_size;
+    std::size_t extent = 0;
+    if (ends_in_marker == has_trailer) {
+        // An IPS size may itself spell EOF. Resolve ambiguous trailers by parsing record boundaries.
+        auto valid = visit_records(patch, wide, extent, final_size, [](auto...) {});
+        if (!valid) return valid.error();
+    } else if (has_trailer) {
+        std::size_t n = 0;
+        for (Byte byte : patch.last(width)) n = (n << 8) | byte;
+        final_size = n;
+        if (n > source.size()) {
+            // Validate before a size trailer can allocate more memory than the input.
+            auto valid = visit_records(patch, wide, extent, final_size, [](auto...) {});
+            if (!valid) return valid.error();
+        }
+    }
+
+    const auto predicted = final_size.value_or(std::max(extent, source.size()));
+    auto out = allocate_output(predicted, options, source);
+    if (!out) return out;
+    auto write = [&](std::size_t at, std::size_t length, View literal, Byte fill) {
+        auto& data = out.value();
+        if (at >= data.size()) return;
+        length = std::min(length, data.size() - at);
+        if (literal.empty()) std::memset(data.data() + at, fill, length);
+        else std::memcpy(data.data() + at, literal.data(), length);
+    };
+    auto checked = visit_records(patch, wide, extent, final_size, write);
+    if (!checked) return checked.error();
+    if (!final_size && extent > predicted) {
+        // Trailerless growth becomes known at EOF. Replay edits after extending with zeros.
+        if (extent > out.value().max_size() || (options.max_output_size && extent > options.max_output_size))
+            return ErrorInfo{ErrorCode::PatchTooLarge, "Target exceeds output size limit"};
+        try {
+            out.value().resize(extent);
+        } catch (const std::bad_alloc&) {
+            return ErrorInfo{ErrorCode::OutOfMemory, "Cannot allocate target"};
+        }
+        checked = visit_records(patch, wide, extent, final_size, write);
+        if (!checked) return checked.error();
+    }
+    return out;
+}
 
 class IPSPatch::Impl {
 public:
-    Bytes patch_data;
-    bool is_ips32_format = false;
-    
     struct Record {
-        std::uint32_t offset;
-        std::uint16_t size;
-        bool is_rle;
-        std::uint16_t rle_size;
-        Byte rle_value;
-        std::vector<Byte> data;
+        std::size_t offset, length;
+        std::size_t literal;
+        Byte fill = 0;
     };
-
+    static constexpr auto fill_record = SIZE_MAX;
+    Bytes literals;
     std::vector<Record> records;
-    
-    Result<void> parse() {
-        records.clear();
-        
-        if (patch_data.size() < IPS_HEADER_SIZE + IPS_EOF_SIZE) {
-            return ErrorInfo{ErrorCode::InvalidPatchFormat, "IPS patch too small"};
-        }
-        
-        std::size_t offset = IPS_HEADER_SIZE;
-        
-        while (offset + 3 <= patch_data.size()) {
+    bool wide = false;
+    std::optional<std::size_t> final_size;
+    std::size_t extent = 0;
 
-            if (std::memcmp(&patch_data[offset], IPS_EOF, IPS_EOF_SIZE) == 0) {
-
-                if (offset + IPS_EOF_SIZE + 4 <= patch_data.size()) {
-                    is_ips32_format = true;
+    Result<void> parse(View bytes) {
+        wide = detail::starts_with(bytes, "IPS32");
+        return visit_records(bytes, wide, extent, final_size,
+            [&](std::size_t pos, std::size_t count, View literal, Byte fill) {
+                auto index = fill_record;
+                if (!literal.empty()) {
+                    index = literals.size();
+                    literals.insert(literals.end(), literal.begin(), literal.end());
                 }
-                break;
-            }
-            
-            if (offset + IPS_RECORD_HEADER_SIZE > patch_data.size()) {
-                return ErrorInfo{ErrorCode::CorruptedPatchData, "Truncated IPS record header"};
-            }
-            
-            Record rec;
-
-            rec.offset = (static_cast<std::uint32_t>(patch_data[offset]) << 16) |
-                        (static_cast<std::uint32_t>(patch_data[offset + 1]) << 8) |
-                        static_cast<std::uint32_t>(patch_data[offset + 2]);
-            offset += 3;
-            
-            rec.size = (static_cast<std::uint16_t>(patch_data[offset]) << 8) |
-                      static_cast<std::uint16_t>(patch_data[offset + 1]);
-            offset += 2;
-            
-            if (rec.size == 0) {
-
-                if (offset + 3 > patch_data.size()) {
-                    return ErrorInfo{ErrorCode::CorruptedPatchData, "Truncated RLE record"};
-                }
-                rec.is_rle = true;
-                rec.rle_size = (static_cast<std::uint16_t>(patch_data[offset]) << 8) |
-                              static_cast<std::uint16_t>(patch_data[offset + 1]);
-                rec.rle_value = patch_data[offset + 2];
-                offset += 3;
-            } else {
-
-                if (offset + rec.size > patch_data.size()) {
-                    return ErrorInfo{ErrorCode::CorruptedPatchData, "Truncated data record"};
-                }
-                rec.is_rle = false;
-                rec.data.assign(patch_data.begin() + offset, patch_data.begin() + offset + rec.size);
-                offset += rec.size;
-            }
-            
-            records.push_back(std::move(rec));
-        }
-        
-        return Result<void>{};
+                records.push_back({pos, count, index, fill});
+            });
     }
 };
 
 IPSPatch::IPSPatch() : impl_(std::make_unique<Impl>()) {}
 IPSPatch::~IPSPatch() = default;
 
-Result<std::unique_ptr<IPSPatch>> IPSPatch::load(const Bytes& patch_data) {
-    if (patch_data.size() < IPS_HEADER_SIZE + IPS_EOF_SIZE) {
-        return ErrorInfo{ErrorCode::InvalidPatchFormat, "IPS patch too small"};
-    }
-    
-    if (std::memcmp(patch_data.data(), IPS_MAGIC, IPS_HEADER_SIZE) != 0) {
+Result<std::unique_ptr<IPSPatch>> IPSPatch::load(const Bytes& data) {
+    return load_view(data);
+}
+
+Result<std::unique_ptr<IPSPatch>> IPSPatch::load_view(View data) try {
+    if (!detail::starts_with(data, "PATCH") && !detail::starts_with(data, "IPS32"))
         return ErrorInfo{ErrorCode::InvalidPatchHeader, "Invalid IPS header"};
-    }
-    
     auto patch = std::unique_ptr<IPSPatch>(new IPSPatch());
-    patch->impl_->patch_data = patch_data;
-    
-    auto parse_result = patch->impl_->parse();
-    if (!parse_result) {
-        return parse_result.error();
-    }
-    
+    auto parsed = patch->impl_->parse(data);
+    if (!parsed) return parsed.error();
     return patch;
+} catch (const std::bad_alloc&) {
+    return ErrorInfo{ErrorCode::OutOfMemory, "Cannot allocate patch records"};
+} catch (const std::length_error&) {
+    return ErrorInfo{ErrorCode::PatchTooLarge, "Too many patch records"};
 }
 
 Result<std::unique_ptr<IPSPatch>> IPSPatch::load_from_file(const std::string& path) {
-    auto data_result = read_file(path);
-    if (!data_result) {
-        return data_result.error();
-    }
-    return load(data_result.value());
+    auto data = read_file(path);
+    if (!data) return data.error();
+    return load(data.value());
 }
 
 Result<PatchMetadata> IPSPatch::get_metadata() const {
-    PatchMetadata metadata;
-    metadata.format = Format::IPS;
-    metadata.has_checksums = false;
-    
-    std::size_t max_offset = 0;
-    for (const auto& rec : impl_->records) {
-        std::size_t rec_end = rec.offset + (rec.is_rle ? rec.rle_size : rec.size);
-        if (rec_end > max_offset) {
-            max_offset = rec_end;
-        }
-    }
-    metadata.target_size = max_offset;
-    
-    return metadata;
+    PatchMetadata info;
+    info.format = get_format();
+    info.target_size = impl_->final_size;
+    info.minimum_target_size = impl_->final_size.value_or(impl_->extent);
+    return info;
 }
 
 Result<Bytes> IPSPatch::apply(const Bytes& source, const PatchOptions& options) const {
+    return apply_view(source, options);
+}
 
-    Bytes output = source;
-    
+Result<Bytes> IPSPatch::apply_view(View source, const PatchOptions& options) const {
+    auto size = impl_->final_size.value_or(std::max(source.size(), impl_->extent));
+    auto result = detail::allocate_output(size, options, source);
+    if (!result) return result;
+    auto& output = result.value();
     for (const auto& rec : impl_->records) {
-        std::size_t required_size = rec.offset + (rec.is_rle ? rec.rle_size : rec.size);
-        
-        if (required_size > output.size()) {
-            output.resize(required_size);
-        }
-        
-        if (rec.is_rle) {
-            std::fill_n(output.begin() + rec.offset, rec.rle_size, rec.rle_value);
-        } else {
-            std::copy(rec.data.begin(), rec.data.end(), output.begin() + rec.offset);
-        }
+        if (rec.offset >= size) continue;
+        auto count = std::min(rec.length, size - rec.offset);
+        if (rec.literal == Impl::fill_record)
+            std::fill_n(output.begin() + rec.offset, count, rec.fill);
+        else
+            std::copy_n(impl_->literals.begin() + rec.literal, count, output.begin() + rec.offset);
     }
-    
-    return output;
+    return result;
 }
 
-Result<void> IPSPatch::apply_to_file(
-    const std::string& source_path,
-    const std::string& output_path,
-    const PatchOptions& options
-) const {
-
-    auto source_result = read_file(source_path);
-    if (!source_result) {
-        return source_result.error();
+Result<void> IPSPatch::apply_to_file(const std::string& source, const std::string& output,
+                                     const PatchOptions& options) const {
+#ifdef __linux__
+    if (!options.create_backup && impl_->records.size() <= 128) {
+        auto reader = open_file_reader(source, options);
+        if (!reader) return reader.error();
+        auto size = reader.value()->size();
+        if (!size) return size.error();
+        View input(reader.value()->data(), size.value());
+        const auto target = impl_->final_size.value_or(std::max(input.size(), impl_->extent));
+        return detail::stage_image(output, *reader.value(), input, target, options,
+            [&](int fd, View) -> Result<void> {
+                std::array<Byte, 4096> fill;
+                for (const auto& rec : impl_->records) {
+                    if (rec.offset >= target) continue;
+                    auto count = std::min(rec.length, target - rec.offset);
+                    if (rec.literal != Impl::fill_record) {
+                        auto written = detail::write_extent(fd, rec.offset, View(impl_->literals).subspan(rec.literal, count));
+                        if (!written) return written;
+                    } else {
+                        fill.fill(rec.fill);
+                        for (std::size_t i = 0; i < count; i += fill.size()) {
+                            auto written = detail::write_extent(fd, rec.offset + i, View(fill).first(std::min(fill.size(), count - i)));
+                            if (!written) return written;
+                        }
+                    }
+                }
+                return {};
+            });
     }
-    
-    auto patched_result = apply(source_result.value(), options);
-    if (!patched_result) {
-        return patched_result.error();
-    }
-    
-    auto& patched_data = patched_result.value();
-    return write_file(output_path, std::span<const Byte>(patched_data.data(), patched_data.size()));
+#endif
+    return Patch::apply_to_file(source, output, options);
 }
 
-Result<void> IPSPatch::validate() const {
-
-    if (impl_->patch_data.size() < IPS_HEADER_SIZE + IPS_EOF_SIZE) {
-        return ErrorInfo{ErrorCode::InvalidPatchFormat, "IPS patch too small"};
-    }
-    
-    if (std::memcmp(impl_->patch_data.data(), IPS_MAGIC, IPS_HEADER_SIZE) != 0) {
-        return ErrorInfo{ErrorCode::InvalidPatchHeader, "Invalid IPS header"};
-    }
-    
-    return Result<void>{};
-}
-
-bool IPSPatch::is_ips32() const noexcept {
-    return impl_->is_ips32_format;
-}
-
+Result<void> IPSPatch::validate() const { return {}; } // load() validates the entire stream.
+bool IPSPatch::is_ips32() const noexcept { return impl_->wide; }
 bool is_ips_format(const Bytes& data) {
-    return data.size() >= IPS_HEADER_SIZE && 
-           std::memcmp(data.data(), IPS_MAGIC, IPS_HEADER_SIZE) == 0;
+    return data.size() >= 5 && (std::memcmp(data.data(), "PATCH", 5) == 0 ||
+                                std::memcmp(data.data(), "IPS32", 5) == 0);
 }
-
 } // namespace iubpatch

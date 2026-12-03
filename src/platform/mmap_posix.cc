@@ -1,4 +1,5 @@
 #include "iubpatch/io.h"
+#include "../sparse_file.h"
 
 #if defined(__unix__) || defined(__APPLE__)
 
@@ -28,7 +29,7 @@ public:
     static Result<std::unique_ptr<Impl>> open(const std::string& path) {
         auto impl = std::make_unique<Impl>();
         
-        impl->fd = ::open(path.c_str(), O_RDONLY);
+        impl->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (impl->fd < 0) {
             return ErrorInfo{ErrorCode::FileNotFound, "Cannot open file: " + path};
         }
@@ -37,7 +38,9 @@ public:
         if (fstat(impl->fd, &st) < 0) {
             return ErrorInfo{ErrorCode::FileReadError, "Cannot stat file: " + path};
         }
-        impl->file_size = st.st_size;
+        if (!S_ISREG(st.st_mode) || st.st_size < 0 || static_cast<std::uintmax_t>(st.st_size) > SIZE_MAX)
+            return ErrorInfo{ErrorCode::MmapFailed, "File cannot be mapped: " + path};
+        impl->file_size = static_cast<std::size_t>(st.st_size);
         
         if (impl->file_size > 0) {
             impl->mapped_data = mmap(nullptr, impl->file_size, PROT_READ, 
@@ -52,6 +55,13 @@ public:
         return impl;
     }
 };
+
+#ifdef __linux__
+int detail::MappedFileAccess::descriptor(const FileReader& reader) {
+    const auto* mapped = dynamic_cast<const MappedFileReader*>(&reader);
+    return mapped && mapped->impl_ ? mapped->impl_->fd : -1;
+}
+#endif
 
 MappedFileReader::MappedFileReader() : impl_(nullptr) {}
 MappedFileReader::~MappedFileReader() = default;
@@ -73,9 +83,10 @@ Result<std::unique_ptr<MappedFileReader>> MappedFileReader::open(const std::stri
 }
 
 Result<Bytes> MappedFileReader::read_all() {
-    if (!impl_ || !impl_->mapped_data) {
+    if (!impl_) {
         return ErrorInfo{ErrorCode::MmapFailed, "No mapped data"};
     }
+    if (impl_->file_size == 0) return Bytes{};
     Bytes result(static_cast<const Byte*>(impl_->mapped_data),
                  static_cast<const Byte*>(impl_->mapped_data) + impl_->file_size);
     return result;
@@ -89,12 +100,13 @@ Result<std::size_t> MappedFileReader::size() const {
 }
 
 Result<Bytes> MappedFileReader::read_range(std::size_t offset, std::size_t length) {
-    if (!impl_ || !impl_->mapped_data) {
+    if (!impl_) {
         return ErrorInfo{ErrorCode::MmapFailed, "No mapped data"};
     }
-    if (offset + length > impl_->file_size) {
+    if (offset > impl_->file_size || length > impl_->file_size - offset) {
         return ErrorInfo{ErrorCode::InvalidArgument, "Read range out of bounds"};
     }
+    if (length == 0) return Bytes{};
     const Byte* start = static_cast<const Byte*>(impl_->mapped_data) + offset;
     Bytes result(start, start + length);
     return result;

@@ -2,6 +2,10 @@
 set(IUBPATCH_SOURCES
   patch_base.cc
   apply.cc
+  crc.cc
+  create.cc
+  file_output.cc
+  sparse_file.cc
   io.cc
   formats/ips.cc
   formats/ups.cc
@@ -22,15 +26,15 @@ if(BUILD_SHARED_LIBS)
   target_compile_definitions(iubpatch INTERFACE IUBPATCH_SHARED)
   
   target_include_directories(iubpatch PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
-    $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>
     $<INSTALL_INTERFACE:include>
   )
   target_compile_features(iubpatch PUBLIC cxx_std_20)
   
   set_target_properties(iubpatch PROPERTIES
     VERSION ${PROJECT_VERSION}
-    SOVERSION ${PROJECT_VERSION_MAJOR}
+    SOVERSION 2
   )
 endif()
 
@@ -39,8 +43,8 @@ if(BUILD_STATIC_LIBS)
   add_library(iubpatch-static STATIC ${IUBPATCH_SOURCES})
   
   target_include_directories(iubpatch-static PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
-    $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>
     $<INSTALL_INTERFACE:include>
   )
   target_compile_features(iubpatch-static PUBLIC cxx_std_20)
@@ -50,6 +54,10 @@ if(BUILD_STATIC_LIBS)
     OUTPUT_NAME iubpatch
   )
   
+  if(MSVC AND BUILD_SHARED_LIBS)
+    set_target_properties(iubpatch-static PROPERTIES OUTPUT_NAME iubpatch-static)
+  endif()
+
   # Add alias for consistent target naming
   add_library(iubpatch::static ALIAS iubpatch-static)
 endif()
@@ -69,11 +77,15 @@ endif()
 # Apply common settings to whichever libraries were built
 foreach(target iubpatch iubpatch-static)
   if(TARGET ${target})
+    target_link_libraries(${target} PRIVATE Threads::Threads)
     target_compile_definitions(${target} PRIVATE
       IUBPATCH_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
       IUBPATCH_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     )
     
+    if(IUB_ENABLE_SIMD)
+      target_compile_definitions(${target} PRIVATE IUB_ENABLE_SIMD)
+    endif()
     if(IUB_ENABLE_MMAP)
       target_compile_definitions(${target} PUBLIC IUB_ENABLE_MMAP=1)
     endif()
@@ -94,19 +106,22 @@ endif()
 
 install(TARGETS ${INSTALL_TARGETS}
   EXPORT iubpatchTargets
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime NAMELINK_COMPONENT development
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT development
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT runtime
   INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
-install(DIRECTORY ${CMAKE_SOURCE_DIR}/include/iubpatch
+install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/iubpatch
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+  COMPONENT development
   FILES_MATCHING PATTERN "*.h"
   PATTERN "*.in" EXCLUDE
 )
 
 # Install generated version header
-install(FILES ${CMAKE_BINARY_DIR}/include/iubpatch/version.h
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/iubpatch
+install(FILES ${PROJECT_BINARY_DIR}/include/iubpatch/version.h
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/iubpatch COMPONENT development
 )
+
+install(FILES ${PROJECT_SOURCE_DIR}/LICENSE.chromium DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/libiubpatch2 COMPONENT runtime)
