@@ -23,24 +23,10 @@ find_library(IUBPatch_LIBRARY
     PATH_SUFFIXES lib
 )
 
-if(IUBPatch_INCLUDE_DIR)
-    if(EXISTS "${IUBPatch_INCLUDE_DIR}/iubpatch/api.h")
-        file(STRINGS "${IUBPatch_INCLUDE_DIR}/iubpatch/api.h" 
-             _version_major_line REGEX "^#define[ \t]+IUBPATCH_VERSION_MAJOR")
-        file(STRINGS "${IUBPatch_INCLUDE_DIR}/iubpatch/api.h" 
-             _version_minor_line REGEX "^#define[ \t]+IUBPATCH_VERSION_MINOR")
-        file(STRINGS "${IUBPatch_INCLUDE_DIR}/iubpatch/api.h" 
-             _version_patch_line REGEX "^#define[ \t]+IUBPATCH_VERSION_PATCH")
-        
-        string(REGEX REPLACE "^#define[ \t]+IUBPATCH_VERSION_MAJOR[ \t]+([0-9]+)" "\\1" 
-               IUBPatch_VERSION_MAJOR "${_version_major_line}")
-        string(REGEX REPLACE "^#define[ \t]+IUBPATCH_VERSION_MINOR[ \t]+([0-9]+)" "\\1" 
-               IUBPatch_VERSION_MINOR "${_version_minor_line}")
-        string(REGEX REPLACE "^#define[ \t]+IUBPATCH_VERSION_PATCH[ \t]+([0-9]+)" "\\1" 
-               IUBPatch_VERSION_PATCH "${_version_patch_line}")
-        
-        set(IUBPatch_VERSION "${IUBPatch_VERSION_MAJOR}.${IUBPatch_VERSION_MINOR}.${IUBPatch_VERSION_PATCH}")
-    endif()
+if(EXISTS "${IUBPatch_INCLUDE_DIR}/iubpatch/version.h")
+    file(STRINGS "${IUBPatch_INCLUDE_DIR}/iubpatch/version.h" _version_line
+        REGEX "return \"[0-9]+[.][0-9]+[.][0-9]+\"")
+    string(REGEX MATCH "[0-9]+[.][0-9]+[.][0-9]+" IUBPatch_VERSION "${_version_line}")
 endif()
 
 if(NOT IUBPatch_VERSION AND PC_IUBPATCH_VERSION)

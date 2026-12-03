@@ -1,8 +1,16 @@
 @PACKAGE_INIT@
 
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
 include("${CMAKE_CURRENT_LIST_DIR}/iubpatchTargets.cmake")
 
-check_required_components(iubpatch)
+if(TARGET iubpatch::iubpatch-static AND NOT TARGET iubpatch::static)
+    add_library(iubpatch::static ALIAS iubpatch::iubpatch-static)
+endif()
+if(NOT TARGET iubpatch::iubpatch)
+    add_library(iubpatch::iubpatch ALIAS iubpatch::iubpatch-static)
+endif()
 
 set(iubpatch_VERSION @PROJECT_VERSION@)
 set(iubpatch_FOUND TRUE)
@@ -11,5 +19,7 @@ set(iubpatch_INCLUDE_DIRS "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
 set(iubpatch_LIBRARIES iubpatch::iubpatch)
 
 set(iubpatch_WITH_MMAP @IUB_ENABLE_MMAP@)
+
+check_required_components(iubpatch)
 
 message(STATUS "Found IUBPatchLib: ${iubpatch_VERSION}")

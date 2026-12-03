@@ -34,6 +34,4 @@ ls -lh *.deb
 
 echo ""
 echo "To install:"
-echo "  sudo dpkg -i libiubpatch0_*.deb"
-echo "  sudo dpkg -i libiubpatch-dev_*.deb"
-echo "  sudo dpkg -i iubpatch-tools_*.deb"
+echo "  sudo apt install ./iubpatch-*.deb"

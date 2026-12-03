@@ -1,3 +1,5 @@
 usr/include/*
 usr/lib/*/libiubpatch.so
 usr/lib/*/pkgconfig/iubpatch.pc
+usr/lib/*/libiubpatch.a
+usr/lib/*/cmake/iubpatch/*

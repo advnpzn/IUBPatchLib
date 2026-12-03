@@ -10,7 +10,7 @@ Standards-Version: 4.6.0
 Homepage: https://github.com/advnpzn/IUBPatchLib
 Rules-Requires-Root: no
 
-Package: libiubpatch0
+Package: libiubpatch2
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Description: Library for IPS, UPS, and BPS binary patch formats
@@ -23,7 +23,7 @@ Description: Library for IPS, UPS, and BPS binary patch formats
 Package: libiubpatch-dev
 Section: libdevel
 Architecture: any
-Depends: libiubpatch0 (= ${binary:Version}), ${misc:Depends}
+Depends: libiubpatch2 (= ${binary:Version}), ${misc:Depends}
 Description: Development files for IUBPatchLib
  IUBPatchLib is a modern, cross-platform C++ library for applying binary
  patches in IPS, UPS, and BPS formats.
@@ -33,7 +33,7 @@ Description: Development files for IUBPatchLib
 Package: iubpatch-tools
 Section: utils
 Architecture: any
-Depends: libiubpatch0 (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Depends: libiubpatch2 (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
 Description: Command-line tools for IPS, UPS, and BPS patches
  Command-line utilities for applying and inspecting IPS, UPS, and BPS
  binary patches.

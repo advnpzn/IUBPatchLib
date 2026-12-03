@@ -2,6 +2,8 @@
 
 include(GNUInstallDirs)
 
+file(RELATIVE_PATH IUB_PC_PREFIX "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig" "${CMAKE_INSTALL_PREFIX}")
+file(RELATIVE_PATH IUB_PC_INCLUDE "${CMAKE_INSTALL_PREFIX}" "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/iubpatch.pc.in
     ${CMAKE_CURRENT_BINARY_DIR}/iubpatch.pc
@@ -9,8 +11,12 @@ configure_file(
 )
 
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/iubpatch.pc
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig COMPONENT development
 )
+
+if(NOT IUB_TOP_LEVEL)
+    return()
+endif()
 
 set(CPACK_PACKAGE_NAME "iubpatch")
 set(CPACK_PACKAGE_VENDOR "IUBPatchLib Contributors")
@@ -49,15 +55,28 @@ set(CPACK_RPM_TOOLS_FILE_NAME "iubpatch-tools-${ARCH}-${PROJECT_VERSION}.rpm")
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "Package Maintainer <advnpzn@proton.me>")
 set(CPACK_DEBIAN_PACKAGE_SECTION "libs")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6 (>= 2.31), libstdc++6 (>= 10)")
+set(CPACK_DEBIAN_RUNTIME_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_TOOLS_PACKAGE_SHLIBDEPS ON)
+set(CPACK_PROJECT_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/CPackOptions.cmake")
+if(BUILD_SHARED_LIBS)
+    # Give dpkg-shlibdeps the built library when packaging the CLI in its own component.
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/deb-libdir-$<CONFIG>.cmake"
+         CONTENT "list(APPEND CPACK_DEBIAN_PACKAGE_SHLIBDEPS_PRIVATE_DIRS [==[$<TARGET_FILE_DIR:iubpatch>]==])\n")
+    set(CPACK_IUB_DEB_LIBDIR_CONFIG "${CMAKE_CURRENT_BINARY_DIR}/deb-libdir")
+    set(CPACK_IUB_CONFIG "${CMAKE_BUILD_TYPE}")
+    if(CMAKE_CONFIGURATION_TYPES)
+        set(CPACK_IUB_MULTI_CONFIG ON)
+    endif()
+endif()
 set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/advnpzn/IUBPatchLib")
 
 set(CPACK_DEB_COMPONENT_INSTALL ON)
-set(CPACK_DEBIAN_RUNTIME_PACKAGE_NAME "libiubpatch0")
+set(CPACK_DEBIAN_ENABLE_COMPONENT_DEPENDS ON)
+set(CPACK_DEBIAN_RUNTIME_PACKAGE_NAME "libiubpatch2")
 set(CPACK_DEBIAN_DEVELOPMENT_PACKAGE_NAME "libiubpatch-dev")
 set(CPACK_DEBIAN_TOOLS_PACKAGE_NAME "iubpatch-tools")
 
-set(CPACK_RPM_PACKAGE_LICENSE "MIT")
+set(CPACK_RPM_PACKAGE_LICENSE "MIT AND BSD-3-Clause")
 set(CPACK_RPM_PACKAGE_GROUP "System Environment/Libraries")
 set(CPACK_RPM_PACKAGE_URL "https://github.com/advnpzn/IUBPatchLib")
 set(CPACK_RPM_PACKAGE_REQUIRES "glibc >= 2.31, libstdc++ >= 10")
@@ -67,15 +86,21 @@ set(CPACK_RPM_RUNTIME_PACKAGE_NAME "iubpatch")
 set(CPACK_RPM_DEVELOPMENT_PACKAGE_NAME "iubpatch-devel")
 set(CPACK_RPM_TOOLS_PACKAGE_NAME "iubpatch-tools")
 
-set(CPACK_COMPONENTS_ALL runtime development tools)
+set(CPACK_COMPONENTS_ALL development)
+if(BUILD_SHARED_LIBS)
+    list(APPEND CPACK_COMPONENTS_ALL runtime)
+    set(CPACK_COMPONENT_DEVELOPMENT_DEPENDS runtime)
+    set(CPACK_COMPONENT_TOOLS_DEPENDS runtime)
+endif()
+if(BUILD_TOOLS)
+    list(APPEND CPACK_COMPONENTS_ALL tools)
+endif()
 set(CPACK_COMPONENT_RUNTIME_DISPLAY_NAME "IUBPatchLib Runtime")
 set(CPACK_COMPONENT_RUNTIME_DESCRIPTION "Shared library for IUBPatchLib")
 set(CPACK_COMPONENT_DEVELOPMENT_DISPLAY_NAME "IUBPatchLib Development")
 set(CPACK_COMPONENT_DEVELOPMENT_DESCRIPTION "Headers, static library, and development files")
-set(CPACK_COMPONENT_DEVELOPMENT_DEPENDS runtime)
 set(CPACK_COMPONENT_TOOLS_DISPLAY_NAME "IUBPatchLib Tools")
 set(CPACK_COMPONENT_TOOLS_DESCRIPTION "Command-line tools")
-set(CPACK_COMPONENT_TOOLS_DEPENDS runtime)
 
 set(CPACK_GENERATOR "TGZ")
 if(UNIX)
@@ -88,32 +113,3 @@ if(UNIX)
 endif()
 
 include(CPack)
-
-set(LIBRARY_TARGETS)
-if(TARGET iubpatch)
-    list(APPEND LIBRARY_TARGETS iubpatch)
-endif()
-if(TARGET iubpatch-static)
-    list(APPEND LIBRARY_TARGETS iubpatch-static)
-endif()
-
-if(LIBRARY_TARGETS)
-    install(TARGETS ${LIBRARY_TARGETS}
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime
-        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT development
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT runtime
-    )
-endif()
-
-install(DIRECTORY ${CMAKE_SOURCE_DIR}/include/iubpatch
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    COMPONENT development
-    FILES_MATCHING PATTERN "*.h"
-)
-
-if(BUILD_TOOLS)
-    install(TARGETS iubpatch-cli
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-        COMPONENT tools
-    )
-endif()

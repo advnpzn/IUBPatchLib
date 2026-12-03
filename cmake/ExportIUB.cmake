@@ -16,13 +16,14 @@ install(EXPORT iubpatchTargets
 configure_package_config_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/iubpatchConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/cmake/iubpatchConfig.cmake
+    PATH_VARS CMAKE_INSTALL_INCLUDEDIR
     INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/iubpatch
 )
 
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/cmake/iubpatchConfigVersion.cmake
     VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
+    COMPATIBILITY SameMinorVersion
 )
 
 install(FILES

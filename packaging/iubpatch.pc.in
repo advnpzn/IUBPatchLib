@@ -1,10 +1,11 @@
-prefix=@CMAKE_INSTALL_PREFIX@
+prefix=${pcfiledir}/@IUB_PC_PREFIX@
 exec_prefix=${prefix}
-libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
-includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+libdir=${pcfiledir}/..
+includedir=${prefix}/@IUB_PC_INCLUDE@
 
 Name: IUBPatchLib
 Description: Modern C++ library for IPS, UPS, and BPS binary patch formats
 Version: @PROJECT_VERSION@
 Libs: -L${libdir} -liubpatch
+Libs.private: @CMAKE_THREAD_LIBS_INIT@
 Cflags: -I${includedir}
