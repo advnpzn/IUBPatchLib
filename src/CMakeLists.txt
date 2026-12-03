@@ -124,4 +124,11 @@ install(FILES ${PROJECT_BINARY_DIR}/include/iubpatch/version.h
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/iubpatch COMPONENT development
 )
 
-install(FILES ${PROJECT_SOURCE_DIR}/LICENSE.chromium DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/libiubpatch2 COMPONENT runtime)
+if(BUILD_SHARED_LIBS)
+  set(license_component runtime)
+else()
+  set(license_component development)
+endif()
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" "${PROJECT_SOURCE_DIR}/LICENSE.chromium"
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/libiubpatch2 COMPONENT ${license_component}
+)
