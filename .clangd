@@ -1,10 +1,5 @@
 CompileFlags:
-  Add:
-    - -DIUBPATCH_EXPORTS
-    - -DIUBPATCH_VERSION_MAJOR=0
-    - -DIUBPATCH_VERSION_MINOR=1
-    - -DIUB_ENABLE_MMAP=1
-  CompilationDatabase: .
+  CompilationDatabase: build
 
 Diagnostics:
   UnusedIncludes: Relaxed
