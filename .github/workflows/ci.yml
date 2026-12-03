@@ -15,45 +15,61 @@ permissions:
 
 jobs:
   build:
-    name: Build and Test
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04]
-        build_type: [Release]
-    
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+        shared: ['ON', 'OFF']
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-    
-    - name: Install dependencies
+    - uses: actions/checkout@v4
+    - name: Configure
+      run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=${{ matrix.shared }} -DBUILD_EXAMPLES=ON
+    - name: Build and test
       run: |
-        sudo apt-get update
-        sudo apt-get install -y cmake g++ rpm
-    
-    - name: Configure CMake
+        cmake --build build --config Release --parallel 3
+        ctest --test-dir build -C Release --output-on-failure
+    - name: Install and consume
+      shell: bash
       run: |
-        cmake -B build \
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-          -DBUILD_SHARED_LIBS=ON \
-          -DBUILD_STATIC_LIBS=ON \
-          -DBUILD_TOOLS=ON \
-          -DBUILD_EXAMPLES=ON \
-          -DBUILD_TESTS=ON
-    
-    - name: Build
-      run: cmake --build build --config ${{ matrix.build_type }} -j$(nproc)
-    
-    - name: Run tests
-      run: cd build && ctest --output-on-failure
-    
-    - name: Check library files
+        cmake --install build --config Release --prefix "$PWD/prefix"
+        cmake -S tests/consumer -B consumer -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/prefix"
+        cmake --build consumer --config Release
+        PATH="$PWD/prefix/bin:$PATH" ctest --test-dir consumer -C Release --output-on-failure
+    - name: Consume using FetchContent
+      if: runner.os == 'Linux'
       run: |
-        ls -lh build/src/libiubpatch.*
-        file build/src/libiubpatch.*
+        cmake -S tests/consumer -B embedded -DIUB_SOURCE="$PWD"
+        cmake --build embedded --parallel 3
+        ctest --test-dir embedded --output-on-failure
+
+  sanitizer:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        acceleration: ["ON", "OFF"]
+    steps:
+    - uses: actions/checkout@v4
+    - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_STATIC_LIBS=OFF -DIUB_ENABLE_MMAP=${{ matrix.acceleration }} -DIUB_ENABLE_SIMD=${{ matrix.acceleration }} -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+    - run: cmake --build build --parallel 3
+    - run: ctest --test-dir build --output-on-failure
+
+  deb-consumer:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+    - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/usr
+    - run: cmake --build build --parallel 3
+    - working-directory: build
+      run: cpack -G DEB
+    - run: |
+        sudo apt-get install -y ./build/*.deb
+        cmake -S tests/consumer -B consumer
+        cmake --build consumer
+        ctest --test-dir consumer --output-on-failure
 
   release:
+    needs: [build, sanitizer, deb-consumer]
     name: Build Release Packages
     runs-on: ubuntu-22.04
     if: github.event_name == 'release'
